@@ -27,6 +27,11 @@ def curve_percent(points, temp):
     return points[-1][1]
 
 
+def apply_pump_floor(commanded: dict, pumps, floor: float) -> dict:
+    """Pumps are never allowed below `floor` %, whatever a group asks for."""
+    return {fid: (max(pct, floor) if fid in pumps else pct) for fid, pct in commanded.items()}
+
+
 class GroupController:
     """One fan group. Call step() once per control cycle."""
 

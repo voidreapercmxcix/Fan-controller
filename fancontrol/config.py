@@ -48,6 +48,8 @@ DEFAULT_CONFIG = {
     "interval": 1.0,               # seconds between control updates
     "sensor_timeout": 10,          # seconds of lost readings before failsafe
     "names": {},                   # user names for fans/sensors, e.g. {"board.fan4": "Front top"}
+    "pumps": [],                   # fans that are really pumps: never run below pump_min
+    "pump_min": 60,                # % a pump is never allowed to drop below
     "log": {"enabled": True, "path": "/var/lib/fan-controller/history.csv", "every": 5},
     "groups": [],
 }
@@ -79,6 +81,14 @@ def validate(cfg: dict, known_fans: set[str] | None = None,
     if not isinstance(names, dict):
         raise ConfigError("names must be an object")
     out["names"] = {str(k): str(v)[:40] for k, v in names.items() if str(v).strip()}
+    pumps = cfg.get("pumps", [])
+    if not isinstance(pumps, list):
+        raise ConfigError("pumps must be a list")
+    for p in pumps:
+        if known_fans is not None and p not in known_fans:
+            raise ConfigError(f"{p} can't be marked as a pump because this app can't control it")
+    out["pumps"] = sorted({str(p) for p in pumps})
+    out["pump_min"] = _num(cfg.get("pump_min", 60), "pump minimum speed", 40, 100)
     log = cfg.get("log", {})
     out["log"]["enabled"] = bool(log.get("enabled", True))
     out["log"]["path"] = str(log.get("path", out["log"]["path"]))

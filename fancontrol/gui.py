@@ -123,6 +123,13 @@ class BoostMeter(QtWidgets.QWidget):
         self.update()
 
     def _status_text(self):
+        text = self._base_status()
+        floor = (self.state or {}).get("pump_floor")
+        if floor is not None and self.group["enabled"]:
+            text += f". Pump kept at {floor:.0f}%"
+        return text
+
+    def _base_status(self):
         g, st = self.group, self.state
         if not g["enabled"]:
             return "Off. These fans stay on BIOS control."
@@ -613,10 +620,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.fan_table = QtWidgets.QTableWidget(0, 5)
         self.fan_table.setHorizontalHeaderLabels(["Fan", "Speed", "Power", "Controlled by", ""])
         self._table_style(self.fan_table)
-        self.fan_table.cellDoubleClicked.connect(lambda r, c: self._rename(self._fan_ids, r))
+        self.fan_table.cellDoubleClicked.connect(lambda r, c: self._fan_settings(r))
         fan_col.addWidget(self.fan_table)
-        tip = QtWidgets.QLabel("Double-click a name to rename it. Identify stops a fan for 6 seconds "
-                               "so you can see which one it is, then it goes straight back.")
+        tip = QtWidgets.QLabel("Double-click a fan to rename it or mark it as a pump. Identify stops a "
+                               "fan for 6 seconds so you can see which one it is. Pumps are never "
+                               "stopped; they run at full speed instead.")
         tip.setObjectName("muted")
         tip.setWordWrap(True)
         fan_col.addWidget(tip)
@@ -848,9 +856,13 @@ class MainWindow(QtWidgets.QMainWindow):
         for r, f in enumerate(rows):
             rpm = "n/a" if f["rpm"] is None else ("stopped" if f["rpm"] == 0 else f"{f['rpm']} rpm")
             pct = "" if f["percent"] is None else f"{f['percent']:.0f}%"
-            name = self._item(f["label"])
+            name = self._item(f["label"] + ("  (pump)" if f.get("pump") else ""))
             name.setToolTip(f["id"])
             self.fan_table.setItem(r, 0, name)
+            button = self.fan_table.cellWidget(r, 4)
+            if button is not None:
+                button.setToolTip("Run this pump at full speed for 6 seconds" if f.get("pump")
+                                  else "Stop this fan for 6 seconds so you can see which one it is")
             self.fan_table.setItem(r, 1, self._item(rpm, QtGui.QColor(MUTED) if f["rpm"] in (None, 0) else None))
             self.fan_table.setItem(r, 2, self._item(pct))
             by = f["controlled_by"]
@@ -867,6 +879,70 @@ class MainWindow(QtWidgets.QMainWindow):
         if not resp.get("ok"):
             QtWidgets.QMessageBox.information(self, "Can't identify that fan", resp.get("error", ""))
 
+    def _fan_settings(self, row):
+        if row >= len(self._fan_ids) or self.service_cfg is None:
+            return
+        fid = self._fan_ids[row]
+        fan = next((f for f in self.status["fans"] if f["id"] == fid), None)
+        if fan is None:
+            return
+        pump_min = self.service_cfg.get("pump_min", 60)
+
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Fan settings")
+        form = QtWidgets.QFormLayout(dlg)
+        name = QtWidgets.QLineEdit(fan["label"])
+        name.setPlaceholderText(fan["default_label"])
+        form.addRow("Name", name)
+        form.addRow("", self._muted_label(f"Connected to {fan['default_label']}. "
+                                          "Leave the name empty to use that."))
+        pump = QtWidgets.QCheckBox("This is a pump")
+        pump.setChecked(fid in self.service_cfg["pumps"])
+        if fan["controllable"]:
+            form.addRow("", pump)
+            form.addRow("", self._muted_label(
+                f"A pump never runs below {pump_min:.0f}%, whatever its group says, and "
+                "Identify runs it at full speed instead of stopping it."))
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Save
+                                             | QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+        dlg.setMinimumWidth(420)
+        if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+
+        cfg = copy.deepcopy(self.service_cfg)
+        if name.text().strip():
+            cfg["names"][fid] = name.text().strip()
+        else:
+            cfg["names"].pop(fid, None)
+        pumps = set(cfg["pumps"])
+        if fan["controllable"]:
+            (pumps.add if pump.isChecked() else pumps.discard)(fid)
+        cfg["pumps"] = sorted(pumps)
+        self._save_settings_only(cfg, "Couldn't save fan settings")
+
+    def _muted_label(self, text):
+        l = QtWidgets.QLabel(text)
+        l.setObjectName("muted")
+        l.setWordWrap(True)
+        return l
+
+    def _save_settings_only(self, cfg, error_title):
+        """Save names/pumps without touching any unsaved group edits."""
+        resp = self.client.request("set_config", config=cfg)
+        if not resp.get("ok"):
+            QtWidgets.QMessageBox.warning(self, error_title, resp.get("error", ""))
+            return
+        self.service_cfg = resp["config"]
+        if self.cfg is not None:
+            for key in ("names", "pumps", "pump_min"):
+                self.cfg[key] = copy.deepcopy(self.service_cfg[key])
+        if not self.dirty:
+            self._refresh_group_list()
+        self.tick()
+
     def _rename(self, ids, row):
         if row >= len(ids) or self.service_cfg is None:
             return
@@ -882,15 +958,7 @@ class MainWindow(QtWidgets.QMainWindow):
             cfg["names"][sid] = text.strip()
         else:
             cfg["names"].pop(sid, None)
-        resp = self.client.request("set_config", config=cfg)
-        if resp.get("ok"):
-            self.service_cfg = resp["config"]
-            if self.cfg is not None:
-                self.cfg["names"] = copy.deepcopy(self.service_cfg["names"])
-            if not self.dirty:
-                self._refresh_group_list()
-        else:
-            QtWidgets.QMessageBox.warning(self, "Couldn't rename", resp.get("error", ""))
+        self._save_settings_only(cfg, "Couldn't rename")
 
     # ---------------------------------------------------------- groups
     def _refresh_group_list(self, select=None):
@@ -914,7 +982,10 @@ class MainWindow(QtWidgets.QMainWindow):
         g = self.cfg["groups"][row]
         used = {f: other["name"] for other in self.cfg["groups"] if other is not g and other["enabled"]
                 for f in other["fans"]}
-        fans = [(f, self.labels.get(f, f), used.get(f)) for f in self.controllable]
+        pumps = set(self.cfg.get("pumps", []))
+        pump_min = self.cfg.get("pump_min", 60)
+        fans = [(f, self.labels.get(f, f) + (f"  (pump, never below {pump_min:.0f}%)" if f in pumps else ""),
+                 used.get(f)) for f in self.controllable]
         sensors = [(s, self.labels.get(s, s)) for s in self.temp_sensors]
         self.editor.load(g, fans, sensors)
         self.editor_stack.setCurrentIndex(1)

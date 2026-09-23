@@ -35,7 +35,7 @@ import time
 from pathlib import Path
 
 from . import config as cfgmod
-from .controller import GroupController, hottest
+from .controller import GroupController, apply_pump_floor, hottest
 from .hardware import Hardware
 
 log = logging.getLogger("fan-controller")
@@ -205,6 +205,7 @@ class Daemon:
                     del self.identify_until[fid]
                 else:
                     commanded[fid] = pct
+            commanded = apply_pump_floor(commanded, self.config["pumps"], self.config["pump_min"])
             self.commanded = commanded
 
             if self.blocked:
@@ -295,6 +296,12 @@ class Daemon:
                     "target": None if c is None else c.target,
                     "output": None if c is None else c.output,
                     "failsafe": False if c is None else c.failsafe,
+                    # set when a pump in this group is being held above the group's speed
+                    "pump_floor": (self.config["pump_min"]
+                                   if c is not None and c.output is not None
+                                   and c.output < self.config["pump_min"]
+                                   and any(f in self.config["pumps"] for f in g["fans"])
+                                   else None),
                 })
             sensors = [{"id": sid, "label": names.get(sid, s.label), "default_label": s.label,
                         "kind": s.kind, "unit": s.unit, "value": self.readings.get(sid)}
@@ -311,6 +318,7 @@ class Daemon:
                 fans.append({"id": fid, "label": names.get(fid, f.label), "default_label": f.label,
                              "rpm": f.rpm(), "percent": percents[fid],
                              "controllable": f.controllable, "controlled_by": by,
+                             "pump": fid in self.config["pumps"],
                              "error": self.errors.get(fid)})
             return {"ok": True, "time": time.time(), "dry_run": self.dry_run,
                     "conflicts": self.conflicts, "blocked": self.blocked, "sensors": sensors, "fans": fans,
@@ -345,7 +353,9 @@ class Daemon:
             # Default: stop the fan briefly, which is easier to spot than a speed-up.
             # Capped at 10 seconds so a fan is never left stopped for long.
             secs = max(2.0, min(10.0, float(req.get("seconds", 6))))
-            pct = 100.0 if req.get("mode") == "full" else 0.0
+            # Pumps are never stopped: they run at full speed instead.
+            is_pump = fid in self.config["pumps"]
+            pct = 100.0 if (req.get("mode") == "full" or is_pump) else 0.0
             with self.lock:
                 self.identify_until[fid] = (time.monotonic() + secs, pct)
             return {"ok": True}

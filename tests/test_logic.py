@@ -6,7 +6,7 @@ import copy
 import unittest
 
 from fancontrol import config as cfgmod
-from fancontrol.controller import GroupController, curve_percent, hottest
+from fancontrol.controller import GroupController, apply_pump_floor, curve_percent, hottest
 
 
 def simple_group(**simple):
@@ -107,6 +107,24 @@ class Safety(unittest.TestCase):
         run(c, [60])
         _, out = run(c, [90], start=1)
         self.assertLessEqual(out, 35)
+
+
+class Pumps(unittest.TestCase):
+    def test_pump_never_below_floor(self):
+        out = apply_pump_floor({"board.fan7": 20, "board.fan4": 20}, ["board.fan7"], 60)
+        self.assertEqual(out["board.fan7"], 60)
+        self.assertEqual(out["board.fan4"], 20)     # normal fans unaffected
+
+    def test_pump_can_go_above_floor(self):
+        self.assertEqual(apply_pump_floor({"board.fan7": 100}, ["board.fan7"], 60)["board.fan7"], 100)
+
+    def test_pump_minimum_cannot_be_set_dangerously_low(self):
+        with self.assertRaises(cfgmod.ConfigError):
+            cfgmod.validate({"pump_min": 10})
+
+    def test_only_controllable_fans_can_be_pumps(self):
+        with self.assertRaises(cfgmod.ConfigError):
+            cfgmod.validate({"pumps": ["kraken.pump"]}, known_fans={"board.fan7"})
 
 
 class Curve(unittest.TestCase):
