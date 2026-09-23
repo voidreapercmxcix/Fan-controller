@@ -50,6 +50,7 @@ DEFAULT_CONFIG = {
     "names": {},                   # user names for fans/sensors, e.g. {"board.fan4": "Front top"}
     "pumps": [],                   # fans that are really pumps: never run below pump_min
     "pump_min": 60,                # % a pump is never allowed to drop below
+    "hidden": [],                  # fans/sensors hidden from the window
     "log": {"enabled": True, "path": "/var/lib/fan-controller/history.csv", "every": 5},
     "groups": [],
 }
@@ -88,7 +89,11 @@ def validate(cfg: dict, known_fans: set[str] | None = None,
         if known_fans is not None and p not in known_fans:
             raise ConfigError(f"{p} can't be marked as a pump because this app can't control it")
     out["pumps"] = sorted({str(p) for p in pumps})
-    out["pump_min"] = _num(cfg.get("pump_min", 60), "pump minimum speed", 40, 100)
+    out["pump_min"] = _num(cfg.get("pump_min", 60), "pump minimum speed", 30, 100)
+    hidden = cfg.get("hidden", [])
+    if not isinstance(hidden, list):
+        raise ConfigError("hidden must be a list")
+    out["hidden"] = sorted({str(h) for h in hidden})
     log = cfg.get("log", {})
     out["log"]["enabled"] = bool(log.get("enabled", True))
     out["log"]["path"] = str(log.get("path", out["log"]["path"]))

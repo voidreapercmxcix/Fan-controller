@@ -575,6 +575,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.labels = {}
         self.history = deque(maxlen=4000)
         self._fan_ids = []
+        self.show_hidden = False
         self._sensor_ids = []
         self._meters = {}
 
@@ -652,6 +653,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._table_style(self.fan_table)
         self.fan_table.cellDoubleClicked.connect(lambda r, c: self._fan_settings(r))
         fan_col.addWidget(self.fan_table)
+        self.hidden_btn = QtWidgets.QPushButton()
+        self.hidden_btn.clicked.connect(self._toggle_hidden)
+        self.hidden_btn.hide()
+        hb = QtWidgets.QHBoxLayout()
+        hb.addWidget(self.hidden_btn)
+        hb.addStretch()
+        fan_col.addLayout(hb)
         tip = QtWidgets.QLabel("Double-click a fan to rename it or mark it as a pump. Identify stops a "
                                "fan for 6 seconds so you can see which one it is. Pumps are never "
                                "stopped; they run at full speed instead.")
@@ -871,11 +879,21 @@ class MainWindow(QtWidgets.QMainWindow):
             self.temp_table.setItem(r, 0, name)
             self.temp_table.setItem(r, 1, self._item(text, col))
 
+    def _toggle_hidden(self):
+        self.show_hidden = not self.show_hidden
+        self.tick()
+
     def _update_fans(self, st):
-        rows = st["fans"]
+        hidden = set(self.service_cfg.get("hidden", [])) if self.service_cfg else set()
+        n_hidden = sum(1 for f in st["fans"] if f["id"] in hidden)
+        rows = [f for f in st["fans"] if self.show_hidden or f["id"] not in hidden]
+        self.hidden_btn.setVisible(n_hidden > 0)
+        self.hidden_btn.setText("Hide them again" if self.show_hidden
+                                else f"Show hidden fans ({n_hidden})")
         ids = [f["id"] for f in rows]
         if ids != self._fan_ids:
             self._fan_ids = ids
+            self.fan_table.setRowCount(0)        # clears old Identify buttons
             self.fan_table.setRowCount(len(rows))
             for r, f in enumerate(rows):
                 if f["controllable"]:
@@ -886,7 +904,8 @@ class MainWindow(QtWidgets.QMainWindow):
         for r, f in enumerate(rows):
             rpm = "n/a" if f["rpm"] is None else ("stopped" if f["rpm"] == 0 else f"{f['rpm']} rpm")
             pct = "" if f["percent"] is None else f"{f['percent']:.0f}%"
-            name = self._item(f["label"] + ("  (pump)" if f.get("pump") else ""))
+            name = self._item(f["label"] + ("  (pump)" if f.get("pump") else "")
+                              + ("  (hidden)" if f["id"] in hidden else ""))
             name.setToolTip(f["id"])
             self.fan_table.setItem(r, 0, name)
             button = self.fan_table.cellWidget(r, 4)
@@ -926,13 +945,31 @@ class MainWindow(QtWidgets.QMainWindow):
         form.addRow("Name", name)
         form.addRow("", self._muted_label(f"Connected to {fan['default_label']}. "
                                           "Leave the name empty to use that."))
-        pump = QtWidgets.QCheckBox("This is a pump")
-        pump.setChecked(fid in self.service_cfg["pumps"])
+        builtin = fan.get("builtin_pump", False)
+        pump = QtWidgets.QCheckBox("This is a pump (reported by the cooler)" if builtin
+                                   else "This is a pump")
+        pump.setChecked(builtin or fid in self.service_cfg["pumps"])
+        pump.setEnabled(not builtin)
+        pump_floor = GuardedSpinBox()
+        pump_floor.setRange(30, 100)
+        pump_floor.setSingleStep(5)
+        pump_floor.setSuffix(" %")
+        pump_floor.setMaximumWidth(120)
+        pump_floor.setValue(int(round(pump_min)))
         if fan["controllable"]:
             form.addRow("", pump)
+            form.addRow("Pumps never below", pump_floor)
             form.addRow("", self._muted_label(
-                f"A pump never runs below {pump_min:.0f}%, whatever its group says, and "
-                "Identify runs it at full speed instead of stopping it."))
+                "This minimum applies to every pump, whatever its group says. "
+                "Identify runs a pump at full speed instead of stopping it."))
+            pump.toggled.connect(pump_floor.setEnabled)
+            pump_floor.setEnabled(pump.isChecked())
+        hide = QtWidgets.QCheckBox("Hide from the list")
+        hide.setChecked(fid in self.service_cfg.get("hidden", []))
+        form.addRow("", hide)
+        form.addRow("", self._muted_label(
+            "Useful for duplicate readings, like a pump's speed wire on a fan header. "
+            "Hidden fans can be shown again from below the fans list."))
         buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Save
                                              | QtWidgets.QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dlg.accept)
@@ -951,6 +988,11 @@ class MainWindow(QtWidgets.QMainWindow):
         if fan["controllable"]:
             (pumps.add if pump.isChecked() else pumps.discard)(fid)
         cfg["pumps"] = sorted(pumps)
+        if fan["controllable"] and pump.isChecked():
+            cfg["pump_min"] = pump_floor.value()
+        hidden = set(cfg.get("hidden", []))
+        (hidden.add if hide.isChecked() else hidden.discard)(fid)
+        cfg["hidden"] = sorted(hidden)
         self._save_settings_only(cfg, "Couldn't save fan settings")
 
     def _muted_label(self, text):
@@ -967,7 +1009,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self.service_cfg = resp["config"]
         if self.cfg is not None:
-            for key in ("names", "pumps", "pump_min"):
+            for key in ("names", "pumps", "pump_min", "hidden"):
                 self.cfg[key] = copy.deepcopy(self.service_cfg[key])
         if not self.dirty:
             self._refresh_group_list()
@@ -1012,10 +1054,12 @@ class MainWindow(QtWidgets.QMainWindow):
         g = self.cfg["groups"][row]
         used = {f: other["name"] for other in self.cfg["groups"] if other is not g and other["enabled"]
                 for f in other["fans"]}
-        pumps = set(self.cfg.get("pumps", []))
+        pumps = set(self.cfg.get("pumps", [])) | {
+            f["id"] for f in (self.status or {}).get("fans", []) if f.get("builtin_pump")}
         pump_min = self.cfg.get("pump_min", 60)
+        hidden = set(self.cfg.get("hidden", []))
         fans = [(f, self.labels.get(f, f) + (f"  (pump, never below {pump_min:.0f}%)" if f in pumps else ""),
-                 used.get(f)) for f in self.controllable]
+                 used.get(f)) for f in self.controllable if f not in hidden or f in g["fans"]]
         sensors = [(s, self.labels.get(s, s)) for s in self.temp_sensors]
         self.editor.load(g, fans, sensors)
         self.editor_stack.setCurrentIndex(1)

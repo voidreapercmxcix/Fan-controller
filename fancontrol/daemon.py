@@ -66,14 +66,14 @@ def find_conflicts() -> list[str]:
 
 
 class Daemon:
-    def __init__(self, config_path: Path, state_dir: Path, dry_run: bool):
+    def __init__(self, config_path: Path, state_dir: Path, dry_run: bool, hw: Hardware | None = None):
         self.config_path = Path(config_path)
         self.state_dir = Path(state_dir)
         self.dry_run = dry_run
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
 
-        self.hw = Hardware()
+        self.hw = hw if hw is not None else Hardware()
         self.controllers: dict[str, GroupController] = {}
         self.claimed: set[str] = set()
         self.saved_modes = self._load_saved_modes()
@@ -99,6 +99,11 @@ class Daemon:
     def blocked(self) -> bool:
         """True when another controller is running. Dry runs never write, so never block."""
         return bool(self.conflicts) and not self.dry_run
+
+    @property
+    def pump_ids(self) -> set[str]:
+        """User-marked pumps plus pumps the hardware reports (the Kraken)."""
+        return set(self.config["pumps"]) | {f for f, fan in self.hw.fans.items() if fan.is_pump}
 
     @property
     def controllable_fans(self) -> set[str]:
@@ -160,7 +165,7 @@ class Daemon:
             self.saved_modes[fid] = FALLBACK_BIOS_MODE if mode in (None, MANUAL_MODE) else mode
             self._store_saved_modes()
         if not self.dry_run:
-            fan.set_enable_mode(MANUAL_MODE)
+            fan.take_control()
         self.claimed.add(fid)
         log.info("took control of %s", fid)
 
@@ -168,7 +173,7 @@ class Daemon:
         mode = self.saved_modes.get(fid, FALLBACK_BIOS_MODE)
         try:
             if not self.dry_run and fid in self.hw.fans:
-                self.hw.fans[fid].set_enable_mode(mode)
+                self.hw.fans[fid].hand_back(mode)
         except OSError as e:
             log.error("could not hand %s back to BIOS: %s", fid, e)
             return
@@ -193,6 +198,13 @@ class Daemon:
             if now - self._conflict_check > 10 or not self._conflict_check:
                 self.conflicts = find_conflicts()
                 self._conflict_check = now
+                if not self.hw.paths_ok():
+                    # A device went away or moved (e.g. Kraken replugged): find it again.
+                    log.warning("hardware changed; searching for devices again")
+                    self.hw.discover()
+                    for fid in list(self.claimed):
+                        if fid not in self.hw.fans:
+                            self.claimed.discard(fid)
 
             commanded: dict[str, float] = {}
             for c in self.controllers.values():
@@ -205,7 +217,7 @@ class Daemon:
                     del self.identify_until[fid]
                 else:
                     commanded[fid] = pct
-            commanded = apply_pump_floor(commanded, self.config["pumps"], self.config["pump_min"])
+            commanded = apply_pump_floor(commanded, self.pump_ids, self.config["pump_min"])
             self.commanded = commanded
 
             if self.blocked:
@@ -215,6 +227,9 @@ class Daemon:
                     self.release_all()
             else:
                 for fid, pct in commanded.items():
+                    if fid not in self.hw.fans:        # device unplugged right now
+                        self.errors[fid] = "not connected"
+                        continue
                     try:
                         self._claim(fid)
                         if not self.dry_run:
@@ -300,7 +315,7 @@ class Daemon:
                     "pump_floor": (self.config["pump_min"]
                                    if c is not None and c.output is not None
                                    and c.output < self.config["pump_min"]
-                                   and any(f in self.config["pumps"] for f in g["fans"])
+                                   and any(f in self.pump_ids for f in g["fans"])
                                    else None),
                 })
             sensors = [{"id": sid, "label": names.get(sid, s.label), "default_label": s.label,
@@ -318,7 +333,8 @@ class Daemon:
                 fans.append({"id": fid, "label": names.get(fid, f.label), "default_label": f.label,
                              "rpm": f.rpm(), "percent": percents[fid],
                              "controllable": f.controllable, "controlled_by": by,
-                             "pump": fid in self.config["pumps"],
+                             "pump": fid in self.pump_ids,
+                             "builtin_pump": f.is_pump,
                              "error": self.errors.get(fid)})
             return {"ok": True, "time": time.time(), "dry_run": self.dry_run,
                     "conflicts": self.conflicts, "blocked": self.blocked, "sensors": sensors, "fans": fans,
@@ -354,7 +370,7 @@ class Daemon:
             # Capped at 10 seconds so a fan is never left stopped for long.
             secs = max(2.0, min(10.0, float(req.get("seconds", 6))))
             # Pumps are never stopped: they run at full speed instead.
-            is_pump = fid in self.config["pumps"]
+            is_pump = fid in self.pump_ids
             pct = 100.0 if (req.get("mode") == "full" or is_pump) else 0.0
             with self.lock:
                 self.identify_until[fid] = (time.monotonic() + secs, pct)
@@ -401,7 +417,7 @@ def restore_from_file(state_dir: Path) -> int:
         fan = hw.fans.get(fid)
         if fan and fan.controllable:
             try:
-                fan.set_enable_mode(int(mode))
+                fan.hand_back(int(mode))
                 log.info("restored %s to mode %s", fid, mode)
             except OSError as e:
                 log.error("could not restore %s: %s", fid, e)

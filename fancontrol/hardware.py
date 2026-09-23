@@ -72,6 +72,10 @@ class Fan:
     enable_path: Path | None = None
     controllable: bool = False
     owner: str = "BIOS"     # who controls it when we don't: BIOS, GPU, Kraken
+    is_pump: bool = False   # a real pump the hardware tells us about (not user-marked)
+
+    def paths_ok(self) -> bool:
+        return self.rpm_path is None or self.rpm_path.exists()
 
     def rpm(self) -> int | None:
         return _read_int(self.rpm_path)
@@ -84,6 +88,12 @@ class Fan:
         return _read_int(self.enable_path)
 
     # --- writes: only ever called by the daemon ---
+    def take_control(self) -> None:
+        self.set_enable_mode(1)          # 1 = manual on hwmon
+
+    def hand_back(self, mode: int) -> None:
+        self.set_enable_mode(mode)       # back to the BIOS mode we saved
+
     def set_enable_mode(self, mode: int) -> None:
         if not self.controllable or self.enable_path is None:
             raise PermissionError(f"{self.id} is not controllable")
@@ -93,6 +103,42 @@ class Fan:
         if not self.controllable or self.pwm_path is None:
             raise PermissionError(f"{self.id} is not controllable")
         pct = max(0.0, min(100.0, pct))
+        _write(self.pwm_path, round(pct * 255 / 100))
+
+
+def safe_pump_curve(temp: int) -> int:
+    """Fallback pump curve (coolant °C -> %) written into the Kraken whenever the
+    app lets go of it, so the pump always looks after itself."""
+    if temp <= 30:
+        return 50
+    if temp <= 40:
+        return 50 + (temp - 30) * 2      # 50% at 30°C -> 70% at 40°C
+    if temp <= 50:
+        return 70 + (temp - 40) * 3      # 70% at 40°C -> 100% at 50°C
+    return 100
+
+
+@dataclass
+class KrakenPump(Fan):
+    """NZXT Kraken pump, driven through the kernel's nzxt-kraken3 driver.
+
+    pwm1_enable: 1 = fixed speed set by pwm1, 2 = the Kraken follows its own
+    coolant-temperature curve (temp1_auto_point1..40_pwm = 20..59 °C).
+    The Kraken keeps whatever it was last told, even if this app stops.
+    """
+    curve_dir: Path | None = None
+
+    def take_control(self) -> None:
+        _write(self.enable_path, 1)
+
+    def hand_back(self, mode: int = 2) -> None:
+        # Always hand back to a safe self-running curve, never a fixed speed.
+        for i, temp in enumerate(range(20, 60), start=1):
+            _write(self.curve_dir / f"temp1_auto_point{i}_pwm", round(safe_pump_curve(temp) * 255 / 100))
+        _write(self.enable_path, 2)
+
+    def set_percent(self, pct: float) -> None:
+        pct = max(20.0, min(100.0, pct))   # the driver's own limits for the pump
         _write(self.pwm_path, round(pct * 255 / 100))
 
 
@@ -106,9 +152,14 @@ class Hardware:
         self.discover()
 
     # ------------------------------------------------------------------ #
+    def _signature(self):
+        """Which devices exist right now; changes when something is plugged in or out."""
+        return tuple(sorted((p.name, _read(p / "name")) for p in self.root.iterdir()))
+
     def discover(self) -> None:
         self.sensors.clear()
         self.fans.clear()
+        self.signature = self._signature()
         counts: dict[str, int] = {}
         for dev in sorted(self.root.iterdir(), key=lambda p: _natural(p.name)):
             name = _read(dev / "name")
@@ -177,9 +228,11 @@ class Hardware:
     def _add_kraken(self, dev: Path, n: int) -> None:
         prefix = "kraken" if n == 0 else f"kraken{n + 1}"
         self._add_temp(f"{prefix}.coolant", "Kraken coolant", dev / "temp1_input")
-        # Pump control is planned for a later version; monitor only for now.
-        self.fans[f"{prefix}.pump"] = Fan(f"{prefix}.pump", "Kraken pump", dev / "fan1_input",
-                                          dev / "pwm1", owner="Kraken")
+        can_drive = (dev / "pwm1_enable").exists() and (dev / "temp1_auto_point40_pwm").exists()
+        self.fans[f"{prefix}.pump"] = KrakenPump(
+            f"{prefix}.pump", "Kraken pump", dev / "fan1_input", dev / "pwm1",
+            dev / "pwm1_enable", controllable=can_drive, owner="Kraken", is_pump=True,
+            curve_dir=dev)
 
     def _add_asusec(self, dev: Path) -> None:
         for label_file in dev.glob("temp*_label"):
@@ -198,6 +251,12 @@ class Hardware:
                                          dev / "fan1_input", owner="BIOS")
 
     # ------------------------------------------------------------------ #
+    def paths_ok(self) -> bool:
+        """False if a device has gone away or moved (e.g. the Kraken was replugged)."""
+        return (self._signature() == self.signature
+                and all(s.path.exists() for s in self.sensors.values())
+                and all(f.paths_ok() for f in self.fans.values()))
+
     def read_sensors(self) -> dict[str, float | None]:
         return {sid: s.read() for sid, s in self.sensors.items()}
 
