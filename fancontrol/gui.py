@@ -107,6 +107,36 @@ def apply_theme(app):
 pg.setConfigOptions(antialias=True, background=PANEL, foreground=MUTED)
 
 
+# ------------------------------------------------------------ click guard
+class GuardedSpinBox(QtWidgets.QSpinBox):
+    """Ignores the mouse wheel until clicked, so scrolling the page never
+    changes a value by accident. The wheel scrolls the page instead."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)   # hovering/wheel won't focus it
+
+    def wheelEvent(self, e):
+        if self.hasFocus():
+            super().wheelEvent(e)
+        else:
+            e.ignore()          # passes the scroll on to the page
+
+
+class GuardedComboBox(QtWidgets.QComboBox):
+    """Same guard for dropdowns."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, e):
+        if self.hasFocus():
+            super().wheelEvent(e)
+        else:
+            e.ignore()
+
+
 # ------------------------------------------------------------ boost meter
 class BoostMeter(QtWidgets.QWidget):
     """Shows where a group's temperature sits relative to its trigger points."""
@@ -354,7 +384,7 @@ class GroupEditor(QtWidgets.QWidget):
         self.mode_curve = QtWidgets.QRadioButton("Curve")
 
         def spin(lo, hi, suffix, step=1):
-            s = QtWidgets.QSpinBox()
+            s = GuardedSpinBox()
             s.setRange(lo, hi)
             s.setSuffix(suffix)
             s.setSingleStep(step)
@@ -689,7 +719,7 @@ class MainWindow(QtWidgets.QMainWindow):
         lay.setContentsMargins(14, 14, 14, 14)
         top = QtWidgets.QHBoxLayout()
         top.addWidget(QtWidgets.QLabel("Show the last"))
-        self.range_box = QtWidgets.QComboBox()
+        self.range_box = GuardedComboBox()
         for label, mins in (("10 minutes", 10), ("30 minutes", 30), ("60 minutes", 60)):
             self.range_box.addItem(label, mins)
         self.range_box.setCurrentIndex(1)
