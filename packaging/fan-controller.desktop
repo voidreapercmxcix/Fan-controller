@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Fan Controller
+Comment=Control case, CPU and AIO fans from one place
+Exec=fan-controller
+Icon=preferences-system
+Categories=System;Monitor;
+Terminal=false

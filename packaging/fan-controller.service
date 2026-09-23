@@ -1,0 +1,19 @@
+[Unit]
+Description=Fan Controller (drives fan groups set up in the Fan Controller app)
+After=systemd-modules-load.service
+
+[Service]
+Type=simple
+Environment=PYTHONPATH=/opt/fan-controller
+ExecStart=/usr/bin/python3 -m fancontrol.daemon
+# Whatever happens to the service, hand every fan back to the BIOS afterwards.
+ExecStopPost=/usr/bin/python3 -m fancontrol.daemon --restore
+RuntimeDirectory=fan-controller
+RuntimeDirectoryPreserve=restart
+StateDirectory=fan-controller
+ConfigurationDirectory=fan-controller
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

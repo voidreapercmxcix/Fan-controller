@@ -1,0 +1,1071 @@
+"""Fan Controller window.
+
+The window never touches hardware. It asks the background service for
+readings and sends it new settings; the service does the rest.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import csv
+import os
+import sys
+import time
+from collections import deque
+
+# PySide6 must load before pyqtgraph. Otherwise pyqtgraph may pick up a
+# different Qt binding (e.g. a pip-installed PyQt6) and the two Qt versions clash.
+os.environ["PYQTGRAPH_QT_LIB"] = "PySide6"
+from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
+from PySide6.QtCore import Qt  # noqa: E402
+
+import numpy as np  # noqa: E402
+import pyqtgraph as pg  # noqa: E402
+
+from . import config as cfgmod
+from .client import Client, ServiceUnavailable
+from .daemon import DEFAULT_SOCKET
+
+# ---------------------------------------------------------------- look
+BG = "#1B2230"
+PANEL = "#232C3C"
+LINE = "#34405A"
+TEXT = "#E4E8EF"
+MUTED = "#8D99AE"
+ACCENT = "#6FA8DC"
+
+SERIES_COLOURS = ["#6FA8DC", "#E0B454", "#E05A5A", "#9BC49B", "#C792EA", "#E88A4A",
+                  "#5FC4C4", "#D4D4D4", "#F28FB1", "#A3B86C"]
+
+
+def temp_colour(t):
+    """Colour carries meaning here: cool blue, then amber, orange and red."""
+    if t is None:
+        return QtGui.QColor(MUTED)
+    if t < 60:
+        return QtGui.QColor("#6FA8DC")
+    if t < 78:
+        return QtGui.QColor("#E0B454")
+    if t < 88:
+        return QtGui.QColor("#E88A4A")
+    return QtGui.QColor("#E05A5A")
+
+
+STYLE = f"""
+QWidget {{ background: {BG}; color: {TEXT}; font-size: 10pt; }}
+QTabWidget::pane {{ border: none; }}
+QTabBar::tab {{ background: transparent; color: {MUTED}; padding: 8px 18px; border: none;
+               border-bottom: 2px solid transparent; }}
+QTabBar::tab:selected {{ color: {TEXT}; border-bottom: 2px solid {ACCENT}; }}
+QTableWidget, QListWidget {{ background: {PANEL}; border: 1px solid {LINE}; border-radius: 6px;
+                             gridline-color: {LINE}; selection-background-color: #2F3D55; }}
+QListWidget::item {{ padding: 2px; }}
+QListWidget::item:selected {{ color: {TEXT}; background: #2F3D55; }}
+QListWidget::indicator {{ width: 13px; height: 13px; border-radius: 3px; }}
+QListWidget::indicator:unchecked {{ border: 1px solid {MUTED}; background: {BG}; }}
+QListWidget::indicator:checked {{ border: 1px solid {ACCENT}; background: {ACCENT}; }}
+QListWidget::indicator:disabled {{ border: 1px solid #3A4556; background: {PANEL}; }}
+QHeaderView::section {{ background: {PANEL}; color: {MUTED}; border: none;
+                        border-bottom: 1px solid {LINE}; padding: 6px; }}
+QPushButton {{ background: #2C374B; border: 1px solid {LINE}; border-radius: 5px; padding: 6px 12px; }}
+QPushButton:hover {{ border-color: {ACCENT}; }}
+QPushButton:disabled {{ color: #5C667A; border-color: #2A3345; }}
+QPushButton#primary {{ background: {ACCENT}; color: #10233A; border: none; font-weight: 600; }}
+QPushButton#primary:disabled {{ background: #34455E; color: #6D7A90; }}
+QLineEdit {{ background: {PANEL}; border: 1px solid {LINE};
+                                                  border-radius: 4px; padding: 4px; }}
+QGroupBox {{ border: 1px solid {LINE}; border-radius: 6px; margin-top: 16px; padding: 10px 8px 8px 8px; }}
+QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 4px; color: {MUTED}; }}
+QLabel#muted {{ color: {MUTED}; }}
+QLabel#heading {{ font-size: 12pt; font-weight: 600; }}
+QLabel#banner {{ background: #3A2E1C; border: 1px solid #B98B35; border-radius: 6px;
+                 padding: 10px; color: #F1D9A4; }}
+QLabel#info {{ background: #1F3048; border: 1px solid #3E5F86; border-radius: 6px;
+               padding: 10px; color: #CFE2F5; }}
+QLabel#error {{ color: #F08A8A; }}
+QLabel#ok {{ color: #9BC49B; }}
+"""
+
+
+def apply_theme(app):
+    app.setStyle("Fusion")
+    pal = QtGui.QPalette()
+    roles = QtGui.QPalette.ColorRole
+    for role, colour in ((roles.Window, BG), (roles.WindowText, TEXT), (roles.Base, PANEL),
+                         (roles.AlternateBase, BG), (roles.Text, TEXT), (roles.Button, "#2C374B"),
+                         (roles.ButtonText, TEXT), (roles.Highlight, ACCENT),
+                         (roles.HighlightedText, "#10233A"), (roles.ToolTipBase, PANEL),
+                         (roles.ToolTipText, TEXT), (roles.PlaceholderText, MUTED), (roles.Mid, LINE),
+                         (roles.Dark, "#151B26"), (roles.Light, "#3A4760")):
+        pal.setColor(role, QtGui.QColor(colour))
+    for role in (roles.Text, roles.WindowText, roles.ButtonText):
+        pal.setColor(QtGui.QPalette.ColorGroup.Disabled, role, QtGui.QColor("#5C667A"))
+    app.setPalette(pal)
+    app.setStyleSheet(STYLE)
+
+
+pg.setConfigOptions(antialias=True, background=PANEL, foreground=MUTED)
+
+
+# ------------------------------------------------------------ boost meter
+class BoostMeter(QtWidgets.QWidget):
+    """Shows where a group's temperature sits relative to its trigger points."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumHeight(78)
+        self.group = None
+        self.state = {}
+        self.sensor_label = ""
+
+    def set_data(self, group: dict, state: dict, sensor_label: str):
+        self.group, self.state, self.sensor_label = group, state or {}, sensor_label
+        self.update()
+
+    def _status_text(self):
+        g, st = self.group, self.state
+        if not g["enabled"]:
+            return "Off. These fans stay on BIOS control."
+        if st.get("failsafe"):
+            return "Temperature reading lost. Running at 100% to be safe."
+        out = st.get("output")
+        if out is None:
+            return "Starting..."
+        if g["mode"] == "curve":
+            return f"Following the curve at {out:.0f}%"
+        s, pending = g["simple"], st.get("pending")
+        if st.get("stage") == "boost":
+            text = f"Boost at {out:.0f}%"
+            if pending is not None:
+                text += f", back to normal in {max(0, s['hold_down'] - pending):.0f} s"
+        else:
+            text = f"Normal at {out:.0f}%"
+            if pending is not None:
+                text += f", boosting in {max(0, s['hold_up'] - pending):.0f} s"
+        return text
+
+    def paintEvent(self, _):
+        if not self.group:
+            return
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        r = QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(QtGui.QPen(QtGui.QColor(LINE)))
+        p.setBrush(QtGui.QColor(PANEL))
+        p.drawRoundedRect(r, 8, 8)
+
+        pad = 16
+        g, st = self.group, self.state
+        temp = st.get("temp")
+        title = QtGui.QFont(self.font())
+        title.setBold(True)
+        p.setFont(title)
+        p.setPen(QtGui.QColor(TEXT))
+        p.drawText(QtCore.QRectF(pad, 8, r.width() / 2, 22), Qt.AlignmentFlag.AlignVCenter, g["name"])
+        p.setFont(self.font())
+        p.setPen(QtGui.QColor(MUTED if not g["enabled"] else TEXT))
+        p.drawText(QtCore.QRectF(r.width() / 2, 8, r.width() / 2 - pad, 22),
+                   Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, self._status_text())
+
+        bar = QtCore.QRectF(pad, 40, r.width() - 2 * pad, 8)
+        if g["mode"] == "simple":
+            lo, hi = g["simple"]["off_temp"] - 15, g["simple"]["on_temp"] + 10
+        else:
+            lo, hi = g["curve"]["points"][0][0], g["curve"]["points"][-1][0]
+        if temp is not None:
+            lo, hi = min(lo, temp - 2), max(hi, temp + 2)
+        span = max(1.0, hi - lo)
+
+        def x(t):
+            return bar.left() + (min(max(t, lo), hi) - lo) / span * bar.width()
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QtGui.QColor(LINE))
+        p.drawRoundedRect(bar, 4, 4)
+
+        small = QtGui.QFont(self.font())
+        small.setPointSizeF(max(7.0, self.font().pointSizeF() - 1.5))
+        if g["mode"] == "simple":
+            off, on = g["simple"]["off_temp"], g["simple"]["on_temp"]
+            zone = QtCore.QRectF(x(off), bar.top(), x(on) - x(off), bar.height())
+            p.setBrush(QtGui.QColor(141, 153, 174, 70))
+            p.drawRect(zone)
+            p.setFont(small)
+            for t, label in ((off, f"{off:.0f}° normal"), (on, f"{on:.0f}° boost")):
+                p.setPen(QtGui.QPen(QtGui.QColor(MUTED), 1))
+                p.drawLine(QtCore.QPointF(x(t), bar.top() - 3), QtCore.QPointF(x(t), bar.bottom() + 3))
+                p.drawText(QtCore.QRectF(x(t) - 60, bar.bottom() + 4, 120, 16),
+                           Qt.AlignmentFlag.AlignHCenter, label)
+
+        if temp is not None and g["enabled"]:
+            col = temp_colour(temp)
+            fill = QtGui.QColor(col)
+            fill.setAlpha(150)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fill)
+            p.drawRoundedRect(QtCore.QRectF(bar.left(), bar.top(), x(temp) - bar.left(), bar.height()), 4, 4)
+            p.setBrush(col)
+            p.drawRoundedRect(QtCore.QRectF(x(temp) - 2, bar.top() - 6, 4, bar.height() + 12), 2, 2)
+            p.setFont(small)
+            p.setPen(col)
+            p.drawText(QtCore.QRectF(pad, bar.bottom() + 4, 200, 16), Qt.AlignmentFlag.AlignLeft,
+                       f"{self.sensor_label} {temp:.0f}°C")
+
+
+# ------------------------------------------------------------ curve editor
+class _DragGraph(pg.GraphItem):
+    """Curve points you can drag. Points can't pass their neighbours."""
+
+    def __init__(self, on_change):
+        super().__init__()
+        self.on_change = on_change
+        self.pts = np.zeros((0, 2))
+        self._drag = None
+
+    def set_points(self, pts):
+        self.pts = np.array(pts, dtype=float)
+        self._refresh()
+
+    def _refresh(self):
+        n = len(self.pts)
+        adj = np.array([[i, i + 1] for i in range(n - 1)], dtype=int) if n > 1 else np.zeros((0, 2), dtype=int)
+        super().setData(pos=self.pts, adj=adj, size=14, symbol="o", pxMode=True,
+                        symbolBrush=pg.mkBrush(ACCENT), symbolPen=pg.mkPen(TEXT, width=1.5),
+                        pen=pg.mkPen(ACCENT, width=2), data=np.arange(n))
+
+    def mouseDragEvent(self, ev):
+        if ev.button() != Qt.MouseButton.LeftButton:
+            ev.ignore()
+            return
+        if ev.isStart():
+            hits = self.scatter.pointsAt(ev.buttonDownPos())
+            if len(hits) == 0:
+                ev.ignore()
+                return
+            self._drag = int(hits[0].data())
+        elif self._drag is None:
+            ev.ignore()
+            return
+        i, pos = self._drag, ev.pos()
+        lo = self.pts[i - 1][0] + 1 if i > 0 else 20
+        hi = self.pts[i + 1][0] - 1 if i < len(self.pts) - 1 else 110
+        self.pts[i] = [round(min(max(pos.x(), lo), hi)), round(min(max(pos.y(), 0), 100))]
+        self._refresh()
+        ev.accept()
+        if ev.isFinish():
+            self._drag = None
+        self.on_change(self.pts.tolist())
+
+
+class CurveEditor(QtWidgets.QWidget):
+    changed = QtCore.Signal(list)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.plot = pg.PlotWidget()
+        self.plot.setMouseEnabled(False, False)
+        self.plot.setMenuEnabled(False)
+        self.plot.hideButtons()
+        self.plot.setXRange(20, 110, padding=0.02)
+        self.plot.setYRange(0, 100, padding=0.04)
+        self.plot.showGrid(x=True, y=True, alpha=0.15)
+        self.plot.setLabel("bottom", "Temperature", units="°C")
+        self.plot.setLabel("left", "Fan speed", units="%")
+        self.plot.setFixedHeight(280)
+        self.graph = _DragGraph(self._emit)
+        self.plot.addItem(self.graph)
+        self.now_line = pg.InfiniteLine(angle=90, pen=pg.mkPen("#E0B454", width=1, style=Qt.PenStyle.DashLine))
+        self.now_line.hide()
+        self.plot.addItem(self.now_line)
+
+        add = QtWidgets.QPushButton("Add point")
+        remove = QtWidgets.QPushButton("Remove last point")
+        add.clicked.connect(self._add)
+        remove.clicked.connect(self._remove)
+        hint = QtWidgets.QLabel("Drag the points to shape the curve. The dashed line is the current temperature.")
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        buttons = QtWidgets.QHBoxLayout()
+        buttons.addWidget(add)
+        buttons.addWidget(remove)
+        buttons.addStretch()
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.plot)
+        lay.addWidget(hint)
+        lay.addLayout(buttons)
+
+    def set_points(self, pts):
+        self.graph.set_points(pts)
+
+    def set_current_temp(self, t):
+        if t is None:
+            self.now_line.hide()
+        else:
+            self.now_line.setValue(t)
+            self.now_line.show()
+
+    def _emit(self, pts):
+        self.changed.emit([[float(a), float(b)] for a, b in pts])
+
+    def _add(self):
+        pts = self.graph.pts.tolist()
+        if len(pts) >= 10:
+            return
+        last = pts[-1] if pts else [40, 30]
+        if last[0] >= 108:
+            return
+        pts.append([min(110, last[0] + 5), min(100, last[1] + 10)])
+        self.graph.set_points(pts)
+        self._emit(pts)
+
+    def _remove(self):
+        pts = self.graph.pts.tolist()
+        if len(pts) > 2:
+            pts.pop()
+            self.graph.set_points(pts)
+            self._emit(pts)
+
+
+# ------------------------------------------------------------ group editor
+class GroupEditor(QtWidgets.QWidget):
+    changed = QtCore.Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.group = None
+        self._loading = False
+
+        self.name = QtWidgets.QLineEdit()
+        self.enabled = QtWidgets.QCheckBox("Let this app control these fans")
+        self.fans = QtWidgets.QListWidget()
+        self.sensors = QtWidgets.QListWidget()
+        for w in (self.fans, self.sensors):
+            w.setMinimumHeight(140)
+
+        self.mode_simple = QtWidgets.QRadioButton("Two speeds (normal and boost)")
+        self.mode_curve = QtWidgets.QRadioButton("Curve")
+
+        def spin(lo, hi, suffix, step=1):
+            s = QtWidgets.QSpinBox()
+            s.setRange(lo, hi)
+            s.setSuffix(suffix)
+            s.setSingleStep(step)
+            s.setMaximumWidth(190)
+            return s
+
+        self.low = spin(0, 100, " %", 5)
+        self.high = spin(0, 100, " %", 5)
+        self.on_temp = spin(20, 110, " °C")
+        self.off_temp = spin(20, 110, " °C")
+        self.hold_up = spin(0, 600, " s")
+        self.hold_down = spin(0, 600, " s")
+        self.ignore_blips = spin(0, 30, " s")
+        self.ignore_blips.setToolTip("A countdown only restarts if the temperature stays on the "
+                                     "wrong side for longer than this. Shorter spikes are ignored.")
+        self.smoothing = spin(0, 120, " s")
+        self.min_pct = spin(0, 100, " %", 5)
+        self.ramp_up = spin(1, 100, " % per second")
+        self.ramp_down = spin(1, 100, " % per second")
+        self.curve = CurveEditor()
+
+        simple_box = QtWidgets.QGroupBox("Two speeds")
+        f = QtWidgets.QFormLayout(simple_box)
+        f.addRow("Normal speed", self.low)
+        f.addRow("Boost speed", self.high)
+        f.addRow("Boost when temperature reaches", self.on_temp)
+        f.addRow("Back to normal below", self.off_temp)
+        f.addRow("Wait before boosting", self.hold_up)
+        f.addRow("Wait before going back", self.hold_down)
+        f.addRow("Ignore spikes shorter than", self.ignore_blips)
+
+        curve_box = QtWidgets.QGroupBox("Curve")
+        cl = QtWidgets.QVBoxLayout(curve_box)
+        cl.addWidget(self.curve)
+        cf = QtWidgets.QFormLayout()
+        cf.addRow("Temperature averaging", self.smoothing)
+        cl.addLayout(cf)
+
+        self.mode_stack = QtWidgets.QStackedWidget()
+        self.mode_stack.addWidget(simple_box)
+        self.mode_stack.addWidget(curve_box)
+        self.mode_stack.currentChanged.connect(self._fit_stack)
+        self._fit_stack(0)
+
+        safety = QtWidgets.QGroupBox("Limits")
+        sf = QtWidgets.QFormLayout(safety)
+        sf.addRow("Never slower than", self.min_pct)
+        sf.addRow("Speed up by at most", self.ramp_up)
+        sf.addRow("Slow down by at most", self.ramp_down)
+
+        top = QtWidgets.QFormLayout()
+        top.addRow("Name", self.name)
+        top.addRow("", self.enabled)
+
+        lists = QtWidgets.QHBoxLayout()
+        fan_col = QtWidgets.QVBoxLayout()
+        fan_col.addWidget(QtWidgets.QLabel("Fans in this group"))
+        fan_col.addWidget(self.fans)
+        sen_col = QtWidgets.QVBoxLayout()
+        sen_col.addWidget(QtWidgets.QLabel("Follow the hottest of"))
+        sen_col.addWidget(self.sensors)
+        lists.addLayout(fan_col)
+        lists.addLayout(sen_col)
+
+        modes = QtWidgets.QHBoxLayout()
+        modes.addWidget(QtWidgets.QLabel("How the speed is chosen:"))
+        modes.addWidget(self.mode_simple)
+        modes.addWidget(self.mode_curve)
+        modes.addStretch()
+
+        inner = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(inner)
+        lay.addLayout(top)
+        lay.addLayout(lists)
+        lay.addLayout(modes)
+        lay.addWidget(self.mode_stack)
+        lay.addWidget(safety)
+        lay.addStretch()
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        scroll.setWidget(inner)
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(scroll)
+
+        self.name.textEdited.connect(self._store)
+        self.enabled.toggled.connect(self._store)
+        self.fans.itemChanged.connect(self._store)
+        self.sensors.itemChanged.connect(self._store)
+        self.mode_simple.toggled.connect(self._store)
+        for s in (self.low, self.high, self.on_temp, self.off_temp, self.hold_up, self.hold_down,
+                  self.ignore_blips,
+                  self.smoothing, self.min_pct, self.ramp_up, self.ramp_down):
+            s.valueChanged.connect(self._store)
+        self.curve.changed.connect(self._curve_changed)
+
+    # fans: list of (id, label, note_or_None). note means it's used elsewhere.
+    def load(self, group: dict, fans, sensors):
+        self._loading = True
+        self.group = group
+        self.name.setText(group["name"])
+        self.enabled.setChecked(group["enabled"])
+        self.fans.clear()
+        for fid, label, used_by in fans:
+            item = QtWidgets.QListWidgetItem(label if not used_by else f"{label}  (in {used_by})")
+            item.setData(Qt.ItemDataRole.UserRole, fid)
+            item.setToolTip(fid)
+            flags = Qt.ItemFlag.ItemIsUserCheckable
+            if not used_by or fid in group["fans"]:
+                flags |= Qt.ItemFlag.ItemIsEnabled
+            item.setFlags(flags)
+            item.setCheckState(Qt.CheckState.Checked if fid in group["fans"] else Qt.CheckState.Unchecked)
+            self.fans.addItem(item)
+        self.sensors.clear()
+        for sid, label in sensors:
+            item = QtWidgets.QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, sid)
+            item.setToolTip(sid)
+            item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+            item.setCheckState(Qt.CheckState.Checked if sid in group["sensors"] else Qt.CheckState.Unchecked)
+            self.sensors.addItem(item)
+        (self.mode_simple if group["mode"] == "simple" else self.mode_curve).setChecked(True)
+        self.mode_stack.setCurrentIndex(0 if group["mode"] == "simple" else 1)
+        s = group["simple"]
+        for w, k in ((self.low, "low"), (self.high, "high"), (self.on_temp, "on_temp"),
+                     (self.off_temp, "off_temp"), (self.hold_up, "hold_up"), (self.hold_down, "hold_down"),
+                     (self.ignore_blips, "ignore_blips")):
+            w.setValue(int(round(s[k])))
+        self.smoothing.setValue(int(round(group["curve"]["smoothing"])))
+        self.curve.set_points(group["curve"]["points"])
+        self.min_pct.setValue(int(round(group["min_percent"])))
+        self.ramp_up.setValue(int(round(group["ramp_up"])))
+        self.ramp_down.setValue(int(round(group["ramp_down"])))
+        self._loading = False
+
+    def _fit_stack(self, index):
+        ignored = QtWidgets.QSizePolicy.Policy.Ignored
+        preferred = QtWidgets.QSizePolicy.Policy.Preferred
+        for i in range(self.mode_stack.count()):
+            pol = preferred if i == index else ignored
+            self.mode_stack.widget(i).setSizePolicy(preferred, pol)
+        self.mode_stack.adjustSize()
+
+    def _checked(self, lw):
+        return [lw.item(i).data(Qt.ItemDataRole.UserRole) for i in range(lw.count())
+                if lw.item(i).checkState() == Qt.CheckState.Checked]
+
+    def _store(self, *_):
+        if self._loading or self.group is None:
+            return
+        g = self.group
+        g["name"] = self.name.text().strip() or "Unnamed group"
+        g["enabled"] = self.enabled.isChecked()
+        g["fans"] = self._checked(self.fans)
+        g["sensors"] = self._checked(self.sensors)
+        g["mode"] = "simple" if self.mode_simple.isChecked() else "curve"
+        self.mode_stack.setCurrentIndex(0 if g["mode"] == "simple" else 1)
+        g["simple"] = {"low": self.low.value(), "high": self.high.value(),
+                       "on_temp": self.on_temp.value(), "off_temp": self.off_temp.value(),
+                       "hold_up": self.hold_up.value(), "hold_down": self.hold_down.value(),
+                       "ignore_blips": self.ignore_blips.value()}
+        g["curve"]["smoothing"] = self.smoothing.value()
+        g["min_percent"] = self.min_pct.value()
+        g["ramp_up"] = self.ramp_up.value()
+        g["ramp_down"] = self.ramp_down.value()
+        self.changed.emit()
+
+    def _curve_changed(self, pts):
+        if self.group is not None and not self._loading:
+            self.group["curve"]["points"] = pts
+            self.changed.emit()
+
+
+# ------------------------------------------------------------ main window
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(self, socket_path: str):
+        super().__init__()
+        self.setWindowTitle("Fan Controller")
+        self.resize(1100, 760)
+        self.client = Client(socket_path)
+        self.status = None
+        self.service_cfg = None      # what the service is running
+        self.cfg = None              # the copy being edited
+        self.dirty = False
+        self.controllable = []
+        self.temp_sensors = []
+        self.labels = {}
+        self.history = deque(maxlen=4000)
+        self._fan_ids = []
+        self._sensor_ids = []
+        self._meters = {}
+
+        self.stack = QtWidgets.QStackedWidget()
+        self.setCentralWidget(self.stack)
+        self.stack.addWidget(self._build_offline())
+        self.tabs = QtWidgets.QTabWidget()
+        self.tabs.addTab(self._build_overview(), "Overview")
+        self.tabs.addTab(self._build_groups(), "Fan groups")
+        self.tabs.addTab(self._build_history(), "History")
+        self.stack.addWidget(self.tabs)
+
+        self.timer = QtCore.QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(1000)
+        self.hist_timer = QtCore.QTimer(self)
+        self.hist_timer.timeout.connect(self.fetch_history)
+        self.hist_timer.start(2000)
+        self.tick()
+
+    # ---------------------------------------------------------- pages
+    def _build_offline(self):
+        w = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(w)
+        lay.addStretch()
+        self.offline_title = QtWidgets.QLabel("Can't reach the fan service")
+        self.offline_title.setObjectName("heading")
+        self.offline_detail = QtWidgets.QLabel()
+        self.offline_detail.setWordWrap(True)
+        self.offline_detail.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        hint = QtWidgets.QLabel("Start it with:  sudo systemctl start fan-controller\n"
+                                "This window will connect on its own once it's running.")
+        hint.setObjectName("muted")
+        hint.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        for x in (self.offline_title, self.offline_detail, hint):
+            x.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lay.addWidget(x)
+        lay.addStretch()
+        return w
+
+    def _build_overview(self):
+        w = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(w)
+        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setSpacing(12)
+        self.banner = QtWidgets.QLabel()
+        self.banner.setWordWrap(True)
+        self.banner.setMargin(4)
+        self.banner.hide()
+        lay.addWidget(self.banner)
+
+        self.meter_box = QtWidgets.QVBoxLayout()
+        self.meter_box.setSpacing(8)
+        self.no_groups = QtWidgets.QLabel("No fan groups yet. Every fan is on BIOS control. "
+                                          "Open Fan groups to set one up.")
+        self.no_groups.setObjectName("muted")
+        self.meter_box.addWidget(self.no_groups)
+        lay.addLayout(self.meter_box)
+
+        cols = QtWidgets.QHBoxLayout()
+        cols.setSpacing(12)
+
+        temp_col = QtWidgets.QVBoxLayout()
+        temp_col.addWidget(self._heading("Temperatures"))
+        self.temp_table = QtWidgets.QTableWidget(0, 2)
+        self.temp_table.setHorizontalHeaderLabels(["Sensor", "Now"])
+        self._table_style(self.temp_table)
+        self.temp_table.cellDoubleClicked.connect(lambda r, c: self._rename(self._sensor_ids, r))
+        temp_col.addWidget(self.temp_table)
+
+        fan_col = QtWidgets.QVBoxLayout()
+        fan_col.addWidget(self._heading("Fans"))
+        self.fan_table = QtWidgets.QTableWidget(0, 5)
+        self.fan_table.setHorizontalHeaderLabels(["Fan", "Speed", "Power", "Controlled by", ""])
+        self._table_style(self.fan_table)
+        self.fan_table.cellDoubleClicked.connect(lambda r, c: self._rename(self._fan_ids, r))
+        fan_col.addWidget(self.fan_table)
+        tip = QtWidgets.QLabel("Double-click a name to rename it. Identify stops a fan for 6 seconds "
+                               "so you can see which one it is, then it goes straight back.")
+        tip.setObjectName("muted")
+        tip.setWordWrap(True)
+        fan_col.addWidget(tip)
+
+        cols.addLayout(temp_col, 2)
+        cols.addLayout(fan_col, 3)
+        lay.addLayout(cols, 1)
+        return w
+
+    def _build_groups(self):
+        w = QtWidgets.QWidget()
+        lay = QtWidgets.QHBoxLayout(w)
+        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setSpacing(14)
+
+        left = QtWidgets.QVBoxLayout()
+        left.addWidget(self._heading("Groups"))
+        self.group_list = QtWidgets.QListWidget()
+        self.group_list.setFixedWidth(230)
+        self.group_list.currentRowChanged.connect(self._select_group)
+        left.addWidget(self.group_list, 1)
+        add = QtWidgets.QPushButton("New group")
+        self.remove_btn = QtWidgets.QPushButton("Delete group")
+        add.clicked.connect(self._add_group)
+        self.remove_btn.clicked.connect(self._remove_group)
+        left.addWidget(add)
+        left.addWidget(self.remove_btn)
+
+        right = QtWidgets.QVBoxLayout()
+        self.editor = GroupEditor()
+        self.editor.changed.connect(self._edited)
+        self.empty_editor = QtWidgets.QLabel("Create a group to choose which fans this app controls "
+                                             "and which temperature they follow.")
+        self.empty_editor.setObjectName("muted")
+        self.empty_editor.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.editor_stack = QtWidgets.QStackedWidget()
+        self.editor_stack.addWidget(self.empty_editor)
+        self.editor_stack.addWidget(self.editor)
+        right.addWidget(self.editor_stack, 1)
+
+        bar = QtWidgets.QHBoxLayout()
+        self.save_msg = QtWidgets.QLabel()
+        self.save_msg.setWordWrap(True)
+        self.discard_btn = QtWidgets.QPushButton("Discard changes")
+        self.save_btn = QtWidgets.QPushButton("Save and apply")
+        self.save_btn.setObjectName("primary")
+        self.discard_btn.clicked.connect(self._discard)
+        self.save_btn.clicked.connect(self._save)
+        bar.addWidget(self.save_msg, 1)
+        bar.addWidget(self.discard_btn)
+        bar.addWidget(self.save_btn)
+        right.addLayout(bar)
+
+        lay.addLayout(left)
+        lay.addLayout(right, 1)
+        self._set_dirty(False)
+        return w
+
+    def _build_history(self):
+        w = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(w)
+        lay.setContentsMargins(14, 14, 14, 14)
+        top = QtWidgets.QHBoxLayout()
+        top.addWidget(QtWidgets.QLabel("Show the last"))
+        self.range_box = QtWidgets.QComboBox()
+        for label, mins in (("10 minutes", 10), ("30 minutes", 30), ("60 minutes", 60)):
+            self.range_box.addItem(label, mins)
+        self.range_box.setCurrentIndex(1)
+        self.range_box.currentIndexChanged.connect(self._redraw_history)
+        top.addWidget(self.range_box)
+        top.addStretch()
+        note = QtWidgets.QLabel("The service keeps the last hour. Longer logs are saved to "
+                                "/var/lib/fan-controller/history.csv")
+        note.setObjectName("muted")
+        top.addWidget(note)
+        export = QtWidgets.QPushButton("Export as CSV")
+        export.clicked.connect(self._export)
+        top.addWidget(export)
+        lay.addLayout(top)
+
+        self.temp_plot = pg.PlotWidget(axisItems={"bottom": pg.DateAxisItem()})
+        self.temp_plot.setLabel("left", "Temperature", units="°C")
+        self.temp_plot.showGrid(x=True, y=True, alpha=0.15)
+        self.temp_plot.addLegend(offset=(10, 10))
+        self.fan_plot = pg.PlotWidget(axisItems={"bottom": pg.DateAxisItem()})
+        self.fan_plot.setLabel("left", "Fan speed", units="%")
+        self.fan_plot.setYRange(0, 100)
+        self.fan_plot.showGrid(x=True, y=True, alpha=0.15)
+        self.fan_plot.addLegend(offset=(10, 10))
+        self.fan_plot.setXLink(self.temp_plot)
+        for plot in (self.temp_plot, self.fan_plot):
+            plot.getAxis("left").setWidth(60)
+        lay.addWidget(self.temp_plot, 3)
+        lay.addWidget(self.fan_plot, 2)
+        self._temp_curves = {}
+        self._fan_curves = {}
+        return w
+
+    # ---------------------------------------------------------- helpers
+    def _heading(self, text):
+        l = QtWidgets.QLabel(text)
+        l.setObjectName("heading")
+        return l
+
+    def _table_style(self, t):
+        t.verticalHeader().hide()
+        t.setShowGrid(False)
+        t.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        t.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.NoSelection)
+        t.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        h = t.horizontalHeader()
+        h.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        for i in range(1, t.columnCount()):
+            h.setSectionResizeMode(i, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        h.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft)
+
+    def _item(self, text, colour=None):
+        it = QtWidgets.QTableWidgetItem(text)
+        if colour is not None:
+            it.setForeground(colour)
+        return it
+
+    # ---------------------------------------------------------- polling
+    def tick(self):
+        try:
+            st = self.client.request("status")
+            self.labels = {x["id"]: x["label"] for x in st["sensors"] + st["fans"]}
+            if self.service_cfg is None:
+                self._load_config()
+        except ServiceUnavailable as e:
+            self.offline_detail.setText(str(e))
+            self.stack.setCurrentIndex(0)
+            self.service_cfg = None
+            return
+        self.status = st
+        self.stack.setCurrentIndex(1)
+        self._update_banner(st)
+        self._update_meters(st)
+        self._update_temps(st)
+        self._update_fans(st)
+        self._update_editor_live(st)
+
+    def _load_config(self):
+        resp = self.client.request("get_config")
+        self.service_cfg = resp["config"]
+        self.controllable = resp["controllable_fans"]
+        self.temp_sensors = resp["temp_sensors"]
+        if not self.dirty:
+            self.cfg = copy.deepcopy(self.service_cfg)
+            self._refresh_group_list()
+
+    def fetch_history(self):
+        if self.status is None:
+            return
+        since = self.history[-1]["t"] if self.history else 0
+        try:
+            samples = self.client.request("history", since=since)["samples"]
+        except ServiceUnavailable:
+            return
+        self.history.extend(samples)
+        if self.tabs.currentIndex() == 2:
+            self._redraw_history()
+
+    # ---------------------------------------------------------- overview
+    def _update_banner(self, st):
+        if st.get("blocked"):
+            names = ", ".join("CoolerControl" if c == "coolercontrold" else c for c in st["conflicts"])
+            self.banner.setObjectName("banner")
+            self.banner.setText(f"{names} is running, so this app is only watching for now. "
+                                "Two fan controllers would fight each other. Stop it with "
+                                "sudo systemctl disable --now coolercontrold to let this app take over.")
+        elif st.get("dry_run"):
+            self.banner.setObjectName("info")
+            self.banner.setText("Test mode. The service shows what it would do, but never changes a fan speed.")
+        else:
+            self.banner.hide()
+            return
+        self.banner.style().unpolish(self.banner)
+        self.banner.style().polish(self.banner)
+        self.banner.show()
+
+    def _update_meters(self, st):
+        groups = self.service_cfg["groups"] if self.service_cfg else []
+        states = {g["name"]: g for g in st["groups"]}
+        names = [g["name"] for g in groups]
+        if list(self._meters) != names:
+            for m in self._meters.values():
+                m.setParent(None)
+            self._meters = {}
+            for n in names:
+                m = BoostMeter()
+                self._meters[n] = m
+                self.meter_box.addWidget(m)
+        self.no_groups.setVisible(not groups)
+        for g in groups:
+            sensor = g["sensors"][0] if len(g["sensors"]) == 1 else None
+            label = self.labels.get(sensor, "") if sensor else "Hottest"
+            self._meters[g["name"]].set_data(g, states.get(g["name"]), label)
+
+    def _update_temps(self, st):
+        rows = st["sensors"]
+        ids = [s["id"] for s in rows]
+        if ids != self._sensor_ids:
+            self._sensor_ids = ids
+            self.temp_table.setRowCount(len(rows))
+        for r, s in enumerate(rows):
+            v = s["value"]
+            if s["kind"] == "power":
+                text, col = ("n/a" if v is None else f"{v:.0f} W"), QtGui.QColor(TEXT)
+            else:
+                text, col = ("n/a" if v is None else f"{v:.1f} °C"), temp_colour(v)
+            name = self._item(s["label"])
+            name.setToolTip(s["id"] if v is not None else f"{s['id']}: no reading right now")
+            self.temp_table.setItem(r, 0, name)
+            self.temp_table.setItem(r, 1, self._item(text, col))
+
+    def _update_fans(self, st):
+        rows = st["fans"]
+        ids = [f["id"] for f in rows]
+        if ids != self._fan_ids:
+            self._fan_ids = ids
+            self.fan_table.setRowCount(len(rows))
+            for r, f in enumerate(rows):
+                if f["controllable"]:
+                    b = QtWidgets.QPushButton("Identify")
+                    b.setToolTip("Stop this fan for 6 seconds so you can see which one it is")
+                    b.clicked.connect(lambda _=False, fid=f["id"]: self._identify(fid))
+                    self.fan_table.setCellWidget(r, 4, b)
+        for r, f in enumerate(rows):
+            rpm = "n/a" if f["rpm"] is None else ("stopped" if f["rpm"] == 0 else f"{f['rpm']} rpm")
+            pct = "" if f["percent"] is None else f"{f['percent']:.0f}%"
+            name = self._item(f["label"])
+            name.setToolTip(f["id"])
+            self.fan_table.setItem(r, 0, name)
+            self.fan_table.setItem(r, 1, self._item(rpm, QtGui.QColor(MUTED) if f["rpm"] in (None, 0) else None))
+            self.fan_table.setItem(r, 2, self._item(pct))
+            by = f["controlled_by"]
+            col = QtGui.QColor(ACCENT) if by not in ("BIOS", "GPU", "Kraken") else QtGui.QColor(MUTED)
+            if f.get("error"):
+                by, col = "Error: " + f["error"], QtGui.QColor("#F08A8A")
+            self.fan_table.setItem(r, 3, self._item(by, col))
+
+    def _identify(self, fid):
+        try:
+            resp = self.client.request("identify", fan=fid, seconds=6)
+        except ServiceUnavailable as e:
+            resp = {"ok": False, "error": str(e)}
+        if not resp.get("ok"):
+            QtWidgets.QMessageBox.information(self, "Can't identify that fan", resp.get("error", ""))
+
+    def _rename(self, ids, row):
+        if row >= len(ids) or self.service_cfg is None:
+            return
+        sid = ids[row]
+        current = self.labels.get(sid, sid)
+        text, ok = QtWidgets.QInputDialog.getText(self, "Rename", f"New name for {sid}\n"
+                                                  "(leave empty to use the original name)",
+                                                  text=current)
+        if not ok:
+            return
+        cfg = copy.deepcopy(self.service_cfg)
+        if text.strip():
+            cfg["names"][sid] = text.strip()
+        else:
+            cfg["names"].pop(sid, None)
+        resp = self.client.request("set_config", config=cfg)
+        if resp.get("ok"):
+            self.service_cfg = resp["config"]
+            if self.cfg is not None:
+                self.cfg["names"] = copy.deepcopy(self.service_cfg["names"])
+            if not self.dirty:
+                self._refresh_group_list()
+        else:
+            QtWidgets.QMessageBox.warning(self, "Couldn't rename", resp.get("error", ""))
+
+    # ---------------------------------------------------------- groups
+    def _refresh_group_list(self, select=None):
+        row = self.group_list.currentRow() if select is None else select
+        self.group_list.blockSignals(True)
+        self.group_list.clear()
+        for g in self.cfg["groups"]:
+            self.group_list.addItem(g["name"] + ("" if g["enabled"] else "  (off)"))
+        self.group_list.blockSignals(False)
+        if self.cfg["groups"]:
+            self.group_list.setCurrentRow(max(0, min(row, len(self.cfg["groups"]) - 1)))
+            self._select_group(self.group_list.currentRow())
+        else:
+            self.editor_stack.setCurrentIndex(0)
+        self.remove_btn.setEnabled(bool(self.cfg["groups"]))
+
+    def _select_group(self, row):
+        if self.cfg is None or not (0 <= row < len(self.cfg["groups"])):
+            self.editor_stack.setCurrentIndex(0)
+            return
+        g = self.cfg["groups"][row]
+        used = {f: other["name"] for other in self.cfg["groups"] if other is not g and other["enabled"]
+                for f in other["fans"]}
+        fans = [(f, self.labels.get(f, f), used.get(f)) for f in self.controllable]
+        sensors = [(s, self.labels.get(s, s)) for s in self.temp_sensors]
+        self.editor.load(g, fans, sensors)
+        self.editor_stack.setCurrentIndex(1)
+
+    def _edited(self):
+        row = self.group_list.currentRow()
+        if 0 <= row < len(self.cfg["groups"]):
+            g = self.cfg["groups"][row]
+            self.group_list.item(row).setText(g["name"] + ("" if g["enabled"] else "  (off)"))
+        self._set_dirty(True)
+
+    def _add_group(self):
+        if self.cfg is None:
+            return
+        taken = {g["name"] for g in self.cfg["groups"]}
+        n = 1
+        while f"Group {n}" in taken:
+            n += 1
+        self.cfg["groups"].append(cfgmod.new_group(f"Group {n}"))
+        self._refresh_group_list(select=len(self.cfg["groups"]) - 1)
+        self._set_dirty(True)
+
+    def _remove_group(self):
+        row = self.group_list.currentRow()
+        if self.cfg is None or not (0 <= row < len(self.cfg["groups"])):
+            return
+        name = self.cfg["groups"][row]["name"]
+        if QtWidgets.QMessageBox.question(
+                self, "Delete group", f"Delete {name}? Its fans go back to BIOS control once you save.") \
+                != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        del self.cfg["groups"][row]
+        self._refresh_group_list(select=row - 1)
+        self._set_dirty(True)
+
+    def _set_dirty(self, dirty):
+        self.dirty = dirty
+        self.save_btn.setEnabled(dirty)
+        self.discard_btn.setEnabled(dirty)
+        if dirty:
+            self.save_msg.setObjectName("muted")
+            self.save_msg.setText("Unsaved changes. The fans keep their current settings until you save.")
+        self.save_msg.style().unpolish(self.save_msg)
+        self.save_msg.style().polish(self.save_msg)
+
+    def _save(self):
+        try:
+            resp = self.client.request("set_config", config=self.cfg)
+        except ServiceUnavailable as e:
+            resp = {"ok": False, "error": str(e)}
+        if resp.get("ok"):
+            self.service_cfg = resp["config"]
+            self.cfg = copy.deepcopy(self.service_cfg)
+            self._set_dirty(False)
+            self._refresh_group_list()
+            self.save_msg.setObjectName("ok")
+            self.save_msg.setText("Saved. The new settings are running now.")
+        else:
+            self.save_msg.setObjectName("error")
+            self.save_msg.setText("Not saved: " + resp.get("error", "unknown problem"))
+        self.save_msg.style().unpolish(self.save_msg)
+        self.save_msg.style().polish(self.save_msg)
+
+    def _discard(self):
+        self.cfg = copy.deepcopy(self.service_cfg)
+        self._set_dirty(False)
+        self.save_msg.setText("")
+        self._refresh_group_list()
+
+    def _update_editor_live(self, st):
+        g = self.editor.group
+        if g is None:
+            return
+        readings = {s["id"]: s["value"] for s in st["sensors"]}
+        vals = [readings.get(s) for s in g["sensors"] if readings.get(s) is not None]
+        self.editor.curve.set_current_temp(max(vals) if vals else None)
+
+    # ---------------------------------------------------------- history
+    PREFERRED_TEMPS = ["gpu.junction", "gpu.edge", "gpu.mem", "cpu.tctl", "kraken.coolant", "board.system"]
+
+    def _redraw_history(self):
+        if not self.history:
+            return
+        samples = list(self.history)
+        ts = np.array([s["t"] for s in samples])
+        present = set(samples[-1]["s"])
+        temps = [t for t in self.PREFERRED_TEMPS if t in present]
+        for i, sid in enumerate(temps):
+            ys = np.array([np.nan if s["s"].get(sid) is None else s["s"][sid] for s in samples])
+            if sid not in self._temp_curves:
+                self._temp_curves[sid] = self.temp_plot.plot(
+                    pen=pg.mkPen(SERIES_COLOURS[i % len(SERIES_COLOURS)], width=2),
+                    name=self.labels.get(sid, sid), connect="finite")
+            self._temp_curves[sid].setData(ts, ys)
+
+        fans = [f for f in samples[-1]["p"]
+                if f == "gpu.fan" or (f in self.controllable and any(s["f"].get(f) for s in samples[-30:]))]
+        for i, fid in enumerate(fans):
+            ys = np.array([np.nan if s["p"].get(fid) is None else s["p"][fid] for s in samples])
+            if fid not in self._fan_curves:
+                self._fan_curves[fid] = self.fan_plot.plot(
+                    pen=pg.mkPen(SERIES_COLOURS[i % len(SERIES_COLOURS)], width=2),
+                    name=self.labels.get(fid, fid), connect="finite")
+            self._fan_curves[fid].setData(ts, ys)
+
+        mins = self.range_box.currentData()
+        now = ts[-1]
+        self.temp_plot.setXRange(now - mins * 60, now, padding=0)
+
+    def _export(self):
+        if not self.history:
+            return
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export history", time.strftime("fan-history-%Y%m%d-%H%M.csv"), "CSV files (*.csv)")
+        if not path:
+            return
+        samples = list(self.history)
+        sensors = sorted(samples[-1]["s"])
+        fans = sorted(samples[-1]["f"])
+        with open(path, "w", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["time"] + [self.labels.get(s, s) for s in sensors]
+                       + [f"{self.labels.get(f, f)} rpm" for f in fans]
+                       + [f"{self.labels.get(f, f)} %" for f in fans])
+            for s in samples:
+                w.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(s["t"]))]
+                           + [s["s"].get(x) for x in sensors]
+                           + [s["f"].get(f) for f in fans] + [s["p"].get(f) for f in fans])
+
+    def closeEvent(self, e):
+        if self.dirty and QtWidgets.QMessageBox.question(
+                self, "Unsaved changes", "You have unsaved group changes. Close without saving?") \
+                != QtWidgets.QMessageBox.StandardButton.Yes:
+            e.ignore()
+            return
+        self.client.close()
+        e.accept()
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Fan Controller window")
+    ap.add_argument("--socket", default=DEFAULT_SOCKET)
+    args, qt_args = ap.parse_known_args(argv)
+    app = QtWidgets.QApplication([sys.argv[0]] + qt_args)
+    app.setApplicationName("Fan Controller")
+    app.setDesktopFileName("fan-controller")
+    apply_theme(app)
+    win = MainWindow(args.socket)
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
