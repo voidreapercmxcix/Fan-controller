@@ -336,6 +336,15 @@ class Daemon:
                              "pump": fid in self.pump_ids,
                              "builtin_pump": f.is_pump,
                              "error": self.errors.get(fid)})
+            # Fans that copy another header's speed signal (e.g. CPU_OPT <- CPU_FAN)
+            # show that header's power and controller.
+            by_id = {x["id"]: x for x in fans}
+            for follower, leader in self.config["links"].items():
+                if follower in by_id and leader in by_id:
+                    lead = by_id[leader]
+                    by_id[follower].update(percent=lead["percent"], follows=leader,
+                                           follows_label=lead["label"],
+                                           controlled_by=lead["controlled_by"])
             return {"ok": True, "time": time.time(), "dry_run": self.dry_run,
                     "conflicts": self.conflicts, "blocked": self.blocked, "sensors": sensors, "fans": fans,
                     "groups": groups}

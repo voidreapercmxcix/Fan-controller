@@ -51,6 +51,8 @@ DEFAULT_CONFIG = {
     "pumps": [],                   # fans that are really pumps: never run below pump_min
     "pump_min": 60,                # % a pump is never allowed to drop below
     "hidden": [],                  # fans/sensors hidden from the window
+    "links": {},                   # read-only fan -> the header that drives it,
+                                   # e.g. {"asus.fan1": "board.fan2"} (CPU_OPT copies CPU_FAN)
     "log": {"enabled": True, "path": "/var/lib/fan-controller/history.csv", "every": 5},
     "groups": [],
 }
@@ -94,6 +96,17 @@ def validate(cfg: dict, known_fans: set[str] | None = None,
     if not isinstance(hidden, list):
         raise ConfigError("hidden must be a list")
     out["hidden"] = sorted({str(h) for h in hidden})
+    links = cfg.get("links", {})
+    if not isinstance(links, dict):
+        raise ConfigError("links must be an object")
+    for follower, leader in links.items():
+        if follower == leader:
+            raise ConfigError(f"{follower} can't follow itself")
+        if known_fans is not None and follower in known_fans:
+            raise ConfigError(f"{follower} has its own speed control, so it doesn't need to follow another fan")
+        if known_fans is not None and leader not in known_fans:
+            raise ConfigError(f"{follower} can only follow a fan this app can control")
+    out["links"] = {str(k): str(v) for k, v in links.items()}
     log = cfg.get("log", {})
     out["log"]["enabled"] = bool(log.get("enabled", True))
     out["log"]["path"] = str(log.get("path", out["log"]["path"]))

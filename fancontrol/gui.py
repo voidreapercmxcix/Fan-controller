@@ -905,6 +905,7 @@ class MainWindow(QtWidgets.QMainWindow):
             rpm = "n/a" if f["rpm"] is None else ("stopped" if f["rpm"] == 0 else f"{f['rpm']} rpm")
             pct = "" if f["percent"] is None else f"{f['percent']:.0f}%"
             name = self._item(f["label"] + ("  (pump)" if f.get("pump") else "")
+                              + (f"  (follows {f['follows_label']})" if f.get("follows") else "")
                               + ("  (hidden)" if f["id"] in hidden else ""))
             name.setToolTip(f["id"])
             self.fan_table.setItem(r, 0, name)
@@ -964,6 +965,20 @@ class MainWindow(QtWidgets.QMainWindow):
                 "Identify runs a pump at full speed instead of stopping it."))
             pump.toggled.connect(pump_floor.setEnabled)
             pump_floor.setEnabled(pump.isChecked())
+        follows = None
+        if not fan["controllable"]:
+            follows = GuardedComboBox()
+            follows.addItem("Nothing (speed reading only)", None)
+            for other in self.status["fans"]:
+                if other["controllable"]:
+                    follows.addItem(other["label"], other["id"])
+            current = self.service_cfg.get("links", {}).get(fid)
+            follows.setCurrentIndex(max(0, follows.findData(current)) if current else 0)
+            form.addRow("Follows", follows)
+            form.addRow("", self._muted_label(
+                "This app can't set this fan's speed directly. If it copies another "
+                "header's speed (like CPU_OPT copying CPU_FAN on ASUS boards), pick that "
+                "header here and control that one instead."))
         hide = QtWidgets.QCheckBox("Hide from the list")
         hide.setChecked(fid in self.service_cfg.get("hidden", []))
         form.addRow("", hide)
@@ -990,6 +1005,13 @@ class MainWindow(QtWidgets.QMainWindow):
         cfg["pumps"] = sorted(pumps)
         if fan["controllable"] and pump.isChecked():
             cfg["pump_min"] = pump_floor.value()
+        if follows is not None:
+            links = dict(cfg.get("links", {}))
+            if follows.currentData():
+                links[fid] = follows.currentData()
+            else:
+                links.pop(fid, None)
+            cfg["links"] = links
         hidden = set(cfg.get("hidden", []))
         (hidden.add if hide.isChecked() else hidden.discard)(fid)
         cfg["hidden"] = sorted(hidden)
@@ -1009,7 +1031,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self.service_cfg = resp["config"]
         if self.cfg is not None:
-            for key in ("names", "pumps", "pump_min", "hidden"):
+            for key in ("names", "pumps", "pump_min", "hidden", "links"):
                 self.cfg[key] = copy.deepcopy(self.service_cfg[key])
         if not self.dirty:
             self._refresh_group_list()
@@ -1058,7 +1080,12 @@ class MainWindow(QtWidgets.QMainWindow):
             f["id"] for f in (self.status or {}).get("fans", []) if f.get("builtin_pump")}
         pump_min = self.cfg.get("pump_min", 60)
         hidden = set(self.cfg.get("hidden", []))
-        fans = [(f, self.labels.get(f, f) + (f"  (pump, never below {pump_min:.0f}%)" if f in pumps else ""),
+        riders = {}
+        for follower, leader in self.cfg.get("links", {}).items():
+            riders.setdefault(leader, []).append(self.labels.get(follower, follower))
+        fans = [(f, self.labels.get(f, f)
+                 + (f"  (pump, never below {pump_min:.0f}%)" if f in pumps else "")
+                 + "".join(f"  + {r}" for r in riders.get(f, [])),
                  used.get(f)) for f in self.controllable if f not in hidden or f in g["fans"]]
         sensors = [(s, self.labels.get(s, s)) for s in self.temp_sensors]
         self.editor.load(g, fans, sensors)

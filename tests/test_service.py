@@ -42,6 +42,11 @@ def fake_pc(root: Path) -> dict:
     for i in range(1, 41):
         w(kraken / f"temp1_auto_point{i}_pwm", 77)
 
+    asus = root / "hwmon7"
+    w(asus / "name", "asusec")
+    w(asus / "fan1_input", 930)
+    w(asus / "fan1_label", "CPU_Opt")
+
     board = root / "hwmon13"
     w(board / "name", "nct6799")
     for i in (4, 7):
@@ -146,6 +151,26 @@ class KrakenPumpControl(unittest.TestCase):
         d.cycle()
         self.assertEqual(read(new / "pwm1_enable"), 1)
         self.assertEqual(read(new / "pwm1"), round(80 * 255 / 100))
+
+    def test_linked_fan_shows_its_leaders_control(self):
+        g = self.pump_group(70)
+        g["fans"] = ["board.fan4"]
+        d = self.daemon([g], links={"asus.fan1": "board.fan4"}, names={"board.fan4": "Radiator 1"})
+        d.cycle()
+        opt = {f["id"]: f for f in d.status()["fans"]}["asus.fan1"]
+        self.assertEqual(opt["follows"], "board.fan4")
+        self.assertEqual(opt["follows_label"], "Radiator 1")
+        self.assertEqual(opt["controlled_by"], "Pump")      # the leader's group
+        self.assertEqual(opt["percent"], 70)
+
+    def test_link_rules(self):
+        from fancontrol import config as cfgmod
+        known = {"board.fan2"}
+        cfgmod.validate({"links": {"asus.fan1": "board.fan2"}}, known_fans=known)
+        with self.assertRaises(cfgmod.ConfigError):      # leader must be controllable
+            cfgmod.validate({"links": {"asus.fan1": "gpu.fan"}}, known_fans=known)
+        with self.assertRaises(cfgmod.ConfigError):      # controllable fans don't follow
+            cfgmod.validate({"links": {"board.fan2": "board.fan2"}}, known_fans=known)
 
     def test_safe_curve_never_below_half_and_reaches_full(self):
         values = [safe_pump_curve(t) for t in range(20, 60)]
