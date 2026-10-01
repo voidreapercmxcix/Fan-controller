@@ -87,6 +87,8 @@ class Daemon:
         self._last_cycle = time.monotonic()
         self._last_log = 0.0
         self._log_ok = True
+        self._power_reset_pending = False   # set when the user picks "card default"
+        self.power_error: str | None = None
 
         self.apply_config(cfgmod.load(self.config_path))
         # Fans left in manual mode by a crashed previous run go back to BIOS
@@ -127,10 +129,62 @@ class Daemon:
                         c.stage = prev.stage
                 new[g["name"]] = c
             self.controllers = new
+            old = getattr(self, "config", None)
+            if old is not None and old.get("gpu_power_cap") is not None \
+                    and cfg.get("gpu_power_cap") is None:
+                self._power_reset_pending = True     # hand the card back its default once
             self.config = cfg
 
+    def _power_range(self):
+        cap = self.hw.power_caps.get("gpu")
+        if cap is None:
+            return None
+        lo, hi = cap.minimum(), cap.maximum()
+        return (lo, hi) if lo is not None and hi is not None else None
+
+    def _apply_power_cap(self) -> None:
+        """Keep the GPU power limit where the user set it (e.g. after a reboot or a
+        driver reset). Does nothing at all unless a limit has been set."""
+        cap = self.hw.power_caps.get("gpu")
+        if cap is None:
+            return
+        try:
+            if self._power_reset_pending:
+                self._power_reset_pending = False
+                default = cap.default()
+                if default is not None and not self.dry_run:
+                    cap.set(default)
+                    log.info("GPU power limit handed back to the card default (%.0f W)", default)
+                self.power_error = None
+                return
+            want = self.config.get("gpu_power_cap")
+            if want is None:
+                return
+            rng = self._power_range()
+            if rng:
+                want = max(rng[0], min(rng[1], want))
+            now = cap.current()
+            if now is None or abs(now - want) >= 1:
+                if not self.dry_run:
+                    cap.set(want)
+                    log.info("GPU power limit set to %.0f W (was %s)", want,
+                             "unknown" if now is None else f"{now:.0f} W")
+            self.power_error = None
+        except OSError as e:
+            if self.power_error != str(e):          # log once, not every second
+                log.error("could not set the GPU power limit: %s", e)
+            self.power_error = str(e)
+
+    def _power_status(self):
+        cap = self.hw.power_caps.get("gpu")
+        if cap is None:
+            return None
+        return {"current": cap.current(), "min": cap.minimum(), "max": cap.maximum(),
+                "default": cap.default(), "target": self.config.get("gpu_power_cap"),
+                "draw": self.readings.get("gpu.power"), "error": self.power_error}
+
     def set_config(self, raw: dict) -> dict:
-        cfg = cfgmod.validate(raw, self.controllable_fans, self.temp_sensors)
+        cfg = cfgmod.validate(raw, self.controllable_fans, self.temp_sensors, self._power_range())
         cfgmod.save(cfg, self.config_path)
         self.apply_config(cfg)
         log.info("config saved (%d groups, %d enabled)", len(cfg["groups"]), len(self.controllers))
@@ -241,6 +295,7 @@ class Daemon:
                 for fid in list(self.claimed - commanded.keys()):
                     self._release(fid)
 
+            self._apply_power_cap()
             self._record(time.time())
 
     def _record(self, wall: float) -> None:
@@ -346,6 +401,7 @@ class Daemon:
                                            follows_label=lead["label"],
                                            controlled_by=lead["controlled_by"])
             return {"ok": True, "time": time.time(), "dry_run": self.dry_run,
+                    "gpu_power": self._power_status(),
                     "conflicts": self.conflicts, "blocked": self.blocked, "sensors": sensors, "fans": fans,
                     "groups": groups}
 

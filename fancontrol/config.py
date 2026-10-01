@@ -51,6 +51,7 @@ DEFAULT_CONFIG = {
     "pumps": [],                   # fans that are really pumps: never run below pump_min
     "pump_min": 60,                # % a pump is never allowed to drop below
     "hidden": [],                  # fans/sensors hidden from the window
+    "gpu_power_cap": None,        # watts; None = leave the card's power limit alone
     "links": {},                   # read-only fan -> the header that drives it,
                                    # e.g. {"asus.fan1": "board.fan2"} (CPU_OPT copies CPU_FAN)
     "log": {"enabled": True, "path": "/var/lib/fan-controller/history.csv", "every": 5},
@@ -73,7 +74,8 @@ def _num(value, name, lo, hi):
 
 
 def validate(cfg: dict, known_fans: set[str] | None = None,
-             known_sensors: set[str] | None = None) -> dict:
+             known_sensors: set[str] | None = None,
+             power_range: tuple[float, float] | None = None) -> dict:
     """Return a cleaned copy of cfg, or raise ConfigError explaining the problem."""
     if not isinstance(cfg, dict):
         raise ConfigError("config must be a JSON object")
@@ -107,6 +109,10 @@ def validate(cfg: dict, known_fans: set[str] | None = None,
         if known_fans is not None and leader not in known_fans:
             raise ConfigError(f"{follower} can only follow a fan this app can control")
     out["links"] = {str(k): str(v) for k, v in links.items()}
+    cap = cfg.get("gpu_power_cap")
+    if cap is not None:
+        lo, hi = power_range if power_range else (1, 1000)
+        out["gpu_power_cap"] = _num(cap, "GPU power limit", lo, hi)
     log = cfg.get("log", {})
     out["log"]["enabled"] = bool(log.get("enabled", True))
     out["log"]["path"] = str(log.get("path", out["log"]["path"]))

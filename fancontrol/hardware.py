@@ -106,6 +106,42 @@ class Fan:
         _write(self.pwm_path, round(pct * 255 / 100))
 
 
+@dataclass
+class PowerCap:
+    """A GPU's power limit (amdgpu power1_cap). Values in watts; hwmon uses microwatts."""
+    id: str
+    dev: Path
+
+    def _w(self, name: str) -> float | None:
+        raw = _read_int(self.dev / name)
+        return None if raw is None else raw / 1_000_000
+
+    def current(self) -> float | None:
+        return self._w("power1_cap")
+
+    def minimum(self) -> float | None:
+        return self._w("power1_cap_min")
+
+    def maximum(self) -> float | None:
+        return self._w("power1_cap_max")
+
+    def default(self) -> float | None:
+        return self._w("power1_cap_default")
+
+    def paths_ok(self) -> bool:
+        return (self.dev / "power1_cap").exists()
+
+    # --- write: only ever called by the daemon ---
+    def set(self, watts: float) -> float:
+        """Set the cap, kept inside the card's own allowed range. Returns what was set."""
+        lo, hi = self.minimum(), self.maximum()
+        if lo is None or hi is None:
+            raise OSError("the card doesn't report its allowed power range")
+        watts = max(lo, min(hi, float(watts)))
+        _write(self.dev / "power1_cap", round(watts * 1_000_000))
+        return watts
+
+
 def safe_pump_curve(temp: int) -> int:
     """Fallback pump curve (coolant °C -> %) written into the Kraken whenever the
     app lets go of it, so the pump always looks after itself."""
@@ -149,6 +185,7 @@ class Hardware:
         self.root = root
         self.sensors: dict[str, Sensor] = {}
         self.fans: dict[str, Fan] = {}
+        self.power_caps: dict[str, PowerCap] = {}
         self.discover()
 
     # ------------------------------------------------------------------ #
@@ -159,6 +196,7 @@ class Hardware:
     def discover(self) -> None:
         self.sensors.clear()
         self.fans.clear()
+        self.power_caps.clear()
         self.signature = self._signature()
         counts: dict[str, int] = {}
         for dev in sorted(self.root.iterdir(), key=lambda p: _natural(p.name)):
@@ -200,6 +238,8 @@ class Hardware:
             if (dev / pfile).exists():
                 self._add_temp(f"{prefix}.power", "GPU power", dev / pfile, "power", 1_000_000.0)
                 break
+        if (dev / "power1_cap").exists() and (dev / "power1_cap_max").exists():
+            self.power_caps[prefix] = PowerCap(prefix, dev)
         # RDNA3/RDNA4: pwm1 is read-only; the fan is run by the card's firmware.
         self.fans[f"{prefix}.fan"] = Fan(f"{prefix}.fan", "GPU fan", dev / "fan1_input",
                                          dev / "pwm1", owner="GPU")
@@ -255,7 +295,8 @@ class Hardware:
         """False if a device has gone away or moved (e.g. the Kraken was replugged)."""
         return (self._signature() == self.signature
                 and all(s.path.exists() for s in self.sensors.values())
-                and all(f.paths_ok() for f in self.fans.values()))
+                and all(f.paths_ok() for f in self.fans.values())
+                and all(p.paths_ok() for p in self.power_caps.values()))
 
     def read_sensors(self) -> dict[str, float | None]:
         return {sid: s.read() for sid, s in self.sensors.items()}

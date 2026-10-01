@@ -27,6 +27,11 @@ def fake_pc(root: Path) -> dict:
     w(gpu / "temp2_input", 70000)
     w(gpu / "fan1_input", 900)
     w(gpu / "pwm1", 50)
+    w(gpu / "power1_average", 250_000_000)
+    w(gpu / "power1_cap", 300_000_000)            # your card: 210-300 W, default 300
+    w(gpu / "power1_cap_min", 210_000_000)
+    w(gpu / "power1_cap_max", 300_000_000)
+    w(gpu / "power1_cap_default", 300_000_000)
 
     cpu = root / "hwmon4"
     w(cpu / "name", "k10temp")
@@ -53,7 +58,7 @@ def fake_pc(root: Path) -> dict:
         w(board / f"pwm{i}", 100)
         w(board / f"pwm{i}_enable", 5)
         w(board / f"fan{i}_input", 900)
-    return {"kraken": kraken, "board": board}
+    return {"kraken": kraken, "board": board, "gpu": gpu}
 
 
 def read(path: Path) -> int:
@@ -177,6 +182,66 @@ class KrakenPumpControl(unittest.TestCase):
         self.assertGreaterEqual(min(values), 50)
         self.assertEqual(values[-1], 100)
         self.assertEqual(values, sorted(values))
+
+
+class GpuPowerLimit(unittest.TestCase):
+    setUp = KrakenPumpControl.setUp
+    tearDown = KrakenPumpControl.tearDown
+    daemon = KrakenPumpControl.daemon
+
+    def cap(self):
+        return read(self.dev["gpu"] / "power1_cap") // 1_000_000
+
+    def test_not_touched_unless_set(self):
+        d = self.daemon([])
+        w(self.dev["gpu"] / "power1_cap", 280_000_000)   # something else set it
+        d.cycle()
+        self.assertEqual(self.cap(), 280)
+
+    def test_applies_the_limit(self):
+        d = self.daemon([], gpu_power_cap=270)
+        d.cycle()
+        self.assertEqual(self.cap(), 270)
+
+    def test_puts_it_back_after_a_reset(self):
+        d = self.daemon([], gpu_power_cap=270)
+        d.cycle()
+        w(self.dev["gpu"] / "power1_cap", 300_000_000)   # reboot / driver reset
+        d.cycle()
+        self.assertEqual(self.cap(), 270)
+
+    def test_reset_to_default_then_hands_off(self):
+        d = self.daemon([], gpu_power_cap=270)
+        d.cycle()
+        cfg = dict(d.config, gpu_power_cap=None)
+        d.set_config(cfg)
+        d.cycle()
+        self.assertEqual(self.cap(), 300)                  # card default
+        w(self.dev["gpu"] / "power1_cap", 250_000_000)   # set by something else later
+        d.cycle()
+        self.assertEqual(self.cap(), 250)                  # no longer managed
+
+    def test_refuses_outside_card_range(self):
+        from fancontrol import config as cfgmod
+        d = self.daemon([])
+        for bad in (150, 350):
+            with self.assertRaises(cfgmod.ConfigError):
+                d.set_config(dict(d.config, gpu_power_cap=bad))
+
+    def test_dry_run_never_writes(self):
+        self.cfg_path.write_text(json.dumps({"log": {"enabled": False}, "gpu_power_cap": 250}))
+        d = Daemon(self.cfg_path, self.state, dry_run=True, hw=self.hw)
+        d._conflict_check = 1e18
+        d.cycle()
+        self.assertEqual(self.cap(), 300)
+
+    def test_status_reports_range_and_draw(self):
+        d = self.daemon([], gpu_power_cap=270)
+        d.cycle()
+        p = d.status()["gpu_power"]
+        self.assertEqual((p["min"], p["max"], p["default"], p["target"]), (210, 300, 300, 270))
+        self.assertEqual(p["current"], 270)
+        self.assertEqual(p["draw"], 250)
 
 
 if __name__ == "__main__":

@@ -77,6 +77,11 @@ QLineEdit {{ background: {PANEL}; border: 1px solid {LINE};
 QGroupBox {{ border: 1px solid {LINE}; border-radius: 6px; margin-top: 16px; padding: 10px 8px 8px 8px; }}
 QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 4px; color: {MUTED}; }}
 QLabel#muted {{ color: {MUTED}; }}
+QFrame#panel {{ background: {PANEL}; border: 1px solid {LINE}; border-radius: 8px; }}
+QFrame#panel QLabel, QFrame#panel QSlider {{ background: transparent; }}
+QSlider::groove:horizontal {{ height: 6px; background: {LINE}; border-radius: 3px; }}
+QSlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 3px; }}
+QSlider::handle:horizontal {{ background: {TEXT}; width: 16px; margin: -6px 0; border-radius: 8px; }}
 QLabel#heading {{ font-size: 12pt; font-weight: 600; }}
 QLabel#banner {{ background: #3A2E1C; border: 1px solid #B98B35; border-radius: 6px;
                  padding: 10px; color: #F1D9A4; }}
@@ -121,6 +126,20 @@ class GuardedSpinBox(QtWidgets.QSpinBox):
             super().wheelEvent(e)
         else:
             e.ignore()          # passes the scroll on to the page
+
+
+class GuardedSlider(QtWidgets.QSlider):
+    """Slider with the same click guard: the wheel scrolls the page until it's clicked."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, e):
+        if self.hasFocus():
+            super().wheelEvent(e)
+        else:
+            e.ignore()
 
 
 class GuardedComboBox(QtWidgets.QComboBox):
@@ -634,6 +653,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.no_groups.setObjectName("muted")
         self.meter_box.addWidget(self.no_groups)
         lay.addLayout(self.meter_box)
+        lay.addWidget(self._build_power_panel())
 
         cols = QtWidgets.QHBoxLayout()
         cols.setSpacing(12)
@@ -803,6 +823,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_meters(st)
         self._update_temps(st)
         self._update_fans(st)
+        self._update_power(st)
         self._update_editor_live(st)
 
     def _load_config(self):
@@ -1024,18 +1045,138 @@ class MainWindow(QtWidgets.QMainWindow):
         return l
 
     def _save_settings_only(self, cfg, error_title):
-        """Save names/pumps without touching any unsaved group edits."""
-        resp = self.client.request("set_config", config=cfg)
+        """Save names/pumps/power limit without touching any unsaved group edits."""
+        try:
+            resp = self.client.request("set_config", config=cfg)
+        except ServiceUnavailable as e:
+            resp = {"ok": False, "error": str(e)}
         if not resp.get("ok"):
             QtWidgets.QMessageBox.warning(self, error_title, resp.get("error", ""))
-            return
+            return False
         self.service_cfg = resp["config"]
         if self.cfg is not None:
-            for key in ("names", "pumps", "pump_min", "hidden", "links"):
+            for key in ("names", "pumps", "pump_min", "hidden", "links", "gpu_power_cap"):
                 self.cfg[key] = copy.deepcopy(self.service_cfg[key])
         if not self.dirty:
             self._refresh_group_list()
         self.tick()
+        return True
+
+    # ---------------------------------------------------------- GPU power limit
+    def _build_power_panel(self):
+        self.power_panel = QtWidgets.QFrame()
+        self.power_panel.setObjectName("panel")
+        lay = QtWidgets.QVBoxLayout(self.power_panel)
+        lay.setContentsMargins(16, 12, 16, 12)
+        lay.setSpacing(8)
+
+        top = QtWidgets.QHBoxLayout()
+        title = QtWidgets.QLabel("GPU power limit")
+        f = title.font()
+        f.setBold(True)
+        title.setFont(f)
+        self.power_draw = QtWidgets.QLabel()
+        top.addWidget(title)
+        top.addStretch()
+        top.addWidget(self.power_draw)
+        lay.addLayout(top)
+
+        row = QtWidgets.QHBoxLayout()
+        self.power_slider = GuardedSlider(Qt.Orientation.Horizontal)
+        self.power_slider.setSingleStep(5)
+        self.power_slider.setPageStep(10)
+        self.power_slider.setTickPosition(QtWidgets.QSlider.TickPosition.TicksBelow)
+        self.power_slider.setTickInterval(10)
+        self.power_slider.valueChanged.connect(self._power_moved)
+        self.power_value = QtWidgets.QLabel()
+        self.power_value.setMinimumWidth(60)
+        self.power_apply = QtWidgets.QPushButton("Apply")
+        self.power_apply.setObjectName("primary")
+        self.power_apply.clicked.connect(self._power_save)
+        self.power_reset = QtWidgets.QPushButton("Reset to card default")
+        self.power_reset.clicked.connect(self._power_reset_default)
+        row.addWidget(self.power_slider, 1)
+        row.addWidget(self.power_value)
+        row.addWidget(self.power_apply)
+        row.addWidget(self.power_reset)
+        lay.addLayout(row)
+
+        self.power_note = QtWidgets.QLabel()
+        self.power_note.setObjectName("muted")
+        self.power_note.setWordWrap(True)
+        lay.addWidget(self.power_note)
+
+        self._power_dirty = False
+        self.power_panel.hide()
+        return self.power_panel
+
+    def _power_moved(self, value):
+        self.power_value.setText(f"{value} W")
+        if not self._power_setting:
+            self._power_dirty = True
+            self.power_apply.setEnabled(True)
+
+    _power_setting = False
+
+    def _update_power(self, st):
+        p = st.get("gpu_power")
+        if not p or p.get("min") is None or p.get("max") is None:
+            self.power_panel.hide()
+            return
+        self.power_panel.show()
+        lo, hi = int(round(p["min"])), int(round(p["max"]))
+        target, current = p.get("target"), p.get("current")
+        self._power_setting = True
+        self.power_slider.setRange(lo, hi)
+        if not self._power_dirty:
+            shown = target if target is not None else current
+            if shown is not None:
+                self.power_slider.setValue(int(round(shown)))
+        self._power_setting = False
+        self.power_value.setText(f"{self.power_slider.value()} W")
+        self.power_apply.setEnabled(self._power_dirty)
+        self.power_reset.setEnabled(target is not None)
+
+        draw = p.get("draw")
+        now = "unknown" if current is None else f"{current:.0f} W"
+        self.power_draw.setText(f"Limit now {now}" + ("" if draw is None else f", drawing {draw:.0f} W"))
+        default = p.get("default")
+        span = f"The card allows {lo} to {hi} W" + ("" if default is None else f", default {default:.0f} W")
+        if p.get("error"):
+            self.power_note.setObjectName("error")
+            note = f"Couldn't set the limit: {p['error']}"
+        elif self._power_dirty:
+            self.power_note.setObjectName("muted")
+            note = f"Not applied yet. Press Apply to set {self.power_slider.value()} W. {span}."
+        elif target is None:
+            self.power_note.setObjectName("muted")
+            note = f"Not managed: the card uses its own setting. {span}."
+        else:
+            self.power_note.setObjectName("muted")
+            note = (f"Kept at {target:.0f} W, including after reboots and driver resets. {span}.")
+            if st.get("dry_run"):
+                note += " Test mode: the card isn't actually changed."
+        self.power_note.setText(note)
+        self.power_note.style().unpolish(self.power_note)
+        self.power_note.style().polish(self.power_note)
+
+    def _power_save(self):
+        if self.service_cfg is None:
+            return
+        cfg = copy.deepcopy(self.service_cfg)
+        cfg["gpu_power_cap"] = self.power_slider.value()
+        if self._save_settings_only(cfg, "Couldn't set the power limit"):
+            self._power_dirty = False
+            self.tick()
+
+    def _power_reset_default(self):
+        if self.service_cfg is None:
+            return
+        cfg = copy.deepcopy(self.service_cfg)
+        cfg["gpu_power_cap"] = None
+        if self._save_settings_only(cfg, "Couldn't reset the power limit"):
+            self._power_dirty = False
+            self.tick()
 
     def _rename(self, ids, row):
         if row >= len(ids) or self.service_cfg is None:
