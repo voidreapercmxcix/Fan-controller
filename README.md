@@ -6,6 +6,9 @@ main idea is that any fan can
 follow any temperature. For example, the front intake fans can follow the GPU
 junction temperature, which the BIOS can't do.
 
+ <img width="2747" height="1991" alt="image" src="https://github.com/user-attachments/assets/8a0b60c3-bdd6-49d1-b333-9350005c232e" />
+
+
 ## How it's built
 
 There are two parts:
@@ -17,6 +20,13 @@ There are two parts:
 
 ## Fan groups
 
+<img width="2741" height="1972" alt="image" src="https://github.com/user-attachments/assets/433924ed-ed6c-4ea1-99ee-2d9cdf850796" />
+
+<img width="1008" height="449" alt="image" src="https://github.com/user-attachments/assets/8000b82d-d052-4c11-ab0b-79a3046379d9" />
+
+<img width="994" height="412" alt="image" src="https://github.com/user-attachments/assets/7aa764da-8482-417d-9a72-114ee3e14251" />
+
+
 A group is a set of fans that share one setting and follow the hottest of one
 or more temperatures. Each group uses one of two modes:
 
@@ -27,6 +37,10 @@ or more temperatures. Each group uses one of two modes:
 - **Curve**: drag points on a graph of temperature against fan speed.
 
 ## Safety
+
+<img width="2775" height="1976" alt="image" src="https://github.com/user-attachments/assets/c4b8db24-12a0-465d-89d3-530db931ede9" />
+
+
 
 - Only fans in a group that is switched on are controlled. Everything else
   stays on the BIOS settings.
