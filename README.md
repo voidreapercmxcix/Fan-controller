@@ -117,6 +117,12 @@ Then open Fan Controller from the app menu. Remove it with `sudo ./uninstall.sh`
 
     python3 -m unittest discover -s tests -t .
 
+    ## 
+    
+  ## 
+
+Made with Claude AI Fable5.2
+    
 ## License
 
 Fan Controller is source-available under the
