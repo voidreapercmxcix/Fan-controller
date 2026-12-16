@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 James
 """Tests for the control logic and config checks. No hardware is touched.
 
 Run with:  python3 -m unittest discover -s tests -v

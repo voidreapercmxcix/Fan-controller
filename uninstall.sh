@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 James
 # Removes Fan Controller and hands every fan back to the BIOS.
 # Run with:  sudo ./uninstall.sh      (your settings in /etc/fan-controller are kept)
 set -euo pipefail

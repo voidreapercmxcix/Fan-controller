@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 James
 """End-to-end tests of the real service against a *fake* copy of this PC's
 hardware in a temp folder. Real writes happen, but only to the fake files,
 so we can check exactly what the service would do to the real devices.

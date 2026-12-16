@@ -1,7 +1,8 @@
 # Fan Controller
 
 One window for every fan in the PC: case and CPU fans on the motherboard, the
-NZXT Kraken pump, and (later) the GPU fan. The main idea is that any fan can
+NZXT Kraken pump, and the GPU (fan speed shown, power limit adjustable). The
+main idea is that any fan can
 follow any temperature. For example, the front intake fans can follow the GPU
 junction temperature, which the BIOS can't do.
 
@@ -37,6 +38,33 @@ or more temperatures. Each group uses one of two modes:
 - Every setting is checked before it's used. A bad value is refused with a
   message saying what's wrong.
 
+## Supported hardware
+
+Linux only. Devices are found through the kernel's hwmon interface, so a part
+works only if its kernel driver is loaded:
+
+- **Motherboard fan headers**: Nuvoton `nct6xxx` Super I/O chips (for example
+  nct6799).
+- **CPU temperature**: AMD, through `k10temp`.
+- **AIO pump**: NZXT Kraken X53/X63/X73, Z53/Z63/Z73, Kraken 2023 and 2023
+  Elite, through `nzxt-kraken3`.
+- **GPU**: AMD cards through `amdgpu`: temperatures, power draw, fan speed
+  (read-only) and the power limit.
+- **Other temperatures**: NVMe drives, and ASUS boards through `asusec`.
+
+Built and tested on one PC (Fedora 44, AMD CPU and GPU). Other boards and
+coolers are untested; use test mode first.
+
+## Requirements
+
+- Python 3.10 or newer and systemd.
+- The service uses only the Python standard library.
+- The window needs PySide6, pyqtgraph and numpy, installed where the system
+  `python3` can see them:
+
+      sudo dnf install python3-pyside6        # Fedora; or: pip install --user PySide6
+      pip install --user pyqtgraph numpy
+
 ## Try it without installing
 
 This runs everything in test mode. No sudo, and no fan speed is ever changed:
@@ -54,9 +82,14 @@ Then open Fan Controller from the app menu. Remove it with `sudo ./uninstall.sh`
 ## Current limits
 
 - The Kraken pump and coolant temperature show "n/a" while CoolerControl is
-  running. Pump control is planned next.
-- GPU fan control needs AMD overdrive enabled with a kernel boot option. Until
-  then the GPU fan is shown but stays under the card's own control.
+  running.
+- Any fan marked as a pump never goes below the pump minimum (60% by default).
+- The GPU fan is shown but not controlled. On recent AMD cards the fan is run
+  by the card's own firmware.
+- A read-only fan that just copies a motherboard header (for example CPU_OPT
+  copying CPU_FAN) can be linked to that header, so it follows it.
+- The GPU power limit can be lowered or raised within the range the card
+  allows. It is left alone unless you set it.
 
 ## Files
 
@@ -69,3 +102,12 @@ Then open Fan Controller from the app menu. Remove it with `sudo ./uninstall.sh`
 ## Tests
 
     python3 -m unittest discover -s tests -t .
+
+## License
+
+Fan Controller is source-available under the
+[PolyForm Shield License 1.0.0](LICENSE.md). You can use it, change it and share
+it for any purpose except building something that competes with it. It is not
+open source in the OSI sense.
+
+Required Notice: Copyright (c) 2026 James (https://github.com/voidreapercmxcix)

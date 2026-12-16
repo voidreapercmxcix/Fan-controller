@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 James
 # Try the app safely: no sudo, no installing, and no fan is ever changed.
 # The service runs in dry-run mode and shows what it *would* do.
 set -euo pipefail

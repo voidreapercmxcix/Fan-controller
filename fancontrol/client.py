@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 James
 """Talks to the background service over its local socket."""
 from __future__ import annotations
 

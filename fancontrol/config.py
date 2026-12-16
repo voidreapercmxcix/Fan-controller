@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 James
 """Configuration: loading, validating and saving.
 
 The config is plain JSON so it can be read and edited by hand if needed.

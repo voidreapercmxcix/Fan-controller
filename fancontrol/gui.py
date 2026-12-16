@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 James
 """Fan Controller window.
 
 The window never touches hardware. It asks the background service for

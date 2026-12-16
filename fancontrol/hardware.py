@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 James
 """Hardware discovery and access through the Linux hwmon interface.
 
 Devices are found by driver *name* (amdgpu, nct6799, x53 ...), never by the

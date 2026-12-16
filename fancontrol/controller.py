@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 James
 """Fan group decision logic.
 
 Pure logic with no hardware access, so it can be tested on its own.

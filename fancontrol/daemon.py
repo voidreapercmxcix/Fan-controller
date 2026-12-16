@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 James
 """The background service that actually drives the fans.
 
 Runs as root (it has to, to write fan speeds). The GUI talks to it over a

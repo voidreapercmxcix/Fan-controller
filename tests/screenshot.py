@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 James
 """Takes screenshots of each tab for design review (developer tool).
 
 Usage: QT_QPA_PLATFORM=offscreen python3 -m tests.screenshot SOCKET OUTDIR

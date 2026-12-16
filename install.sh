@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 James
 # Installs Fan Controller. Run with:  sudo ./install.sh
 # It does NOT start the service or touch any fans. That is a separate step.
 set -euo pipefail
